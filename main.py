@@ -1,4 +1,4 @@
-﻿import os
+import os
 import csv
 import sqlite3
 import time
@@ -7,6 +7,10 @@ import qrcode
 from PIL import Image as PILImage
 
 from kivy.app import App
+from kivy.core.text import LabelBase
+from kivy.config import Config
+Config.set('kivy', 'default_font', ['Tahoma', 'tahoma.ttf', 'tahoma.ttf', 'tahoma.ttf', 'tahoma.ttf'])
+LabelBase.register(name='Roboto', fn_regular='tahoma.ttf', fn_bold='tahoma.ttf')
 from kivy.clock import Clock
 from kivy.core.window import Window
 from kivy.graphics import Color, Rectangle
