@@ -1,4 +1,4 @@
-﻿name: Build Android APK
+name: Build Android APK
 
 on:
   push:
@@ -11,16 +11,24 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-22.04
-    container:
-      image: ghcr.io/kivy/buildozer:latest
-      options: --user root
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fix git safe directory
-        run: git config --global --add safe.directory /__w/smart-pos-android/smart-pos-android
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install system dependencies for Buildozer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool libltdl-dev pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
+
+      - name: Install Buildozer & Cython
+        run: |
+          pip install --upgrade pip setuptools wheel packaging
+          pip install buildozer cython==0.29.36
 
       - name: Cache Buildozer global directory
         uses: actions/cache@v4

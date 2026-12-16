@@ -1,4 +1,4 @@
-﻿[app]
+[app]
 title = Smart POS XP
 package.name = smartposxp
 package.domain = org.smartpos.mobile
