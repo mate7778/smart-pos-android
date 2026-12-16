@@ -117,6 +117,97 @@ def create_qr_texture(payload: str, size=320) -> Texture:
     return tex
 
 
+EAN_L = {
+    "0001101": "0", "0011001": "1", "0010011": "2", "0111101": "3", "0100011": "4",
+    "0110001": "5", "0101111": "6", "0111011": "7", "0110111": "8", "0001011": "9"
+}
+EAN_G = {
+    "0100111": "0", "0110011": "1", "0011011": "2", "0100001": "3", "0011101": "4",
+    "0111001": "5", "0000101": "6", "0010001": "7", "0001001": "8", "0010111": "9"
+}
+EAN_R = {
+    "1110010": "0", "1100110": "1", "1101100": "2", "1000010": "3", "1011100": "4",
+    "1001110": "5", "1010000": "6", "1000100": "7", "1001000": "8", "1110100": "9"
+}
+EAN_FIRST = {
+    "LLLLLL": "0", "LLGLGG": "1", "LLGGLG": "2", "LLGGGL": "3", "LGLLGG": "4",
+    "LGGLLG": "5", "LGGGLL": "6", "LGLGLG": "7", "LGLGGL": "8", "LGGLGL": "9"
+}
+
+def _decode_ean13_row(bits_str: str) -> str:
+    idx = bits_str.find("101")
+    while idx != -1 and idx + 95 <= len(bits_str):
+        seg = bits_str[idx:idx + 95]
+        if seg[45:50] == "01010" and seg[92:95] == "101":
+            left_bits = seg[3:45]
+            right_bits = seg[50:92]
+            parity = ""
+            digits = ""
+            ok = True
+            for i in range(6):
+                chunk = left_bits[i*7:(i+1)*7]
+                if chunk in EAN_L:
+                    parity += "L"
+                    digits += EAN_L[chunk]
+                elif chunk in EAN_G:
+                    parity += "G"
+                    digits += EAN_G[chunk]
+                else:
+                    ok = False
+                    break
+            if ok and parity in EAN_FIRST:
+                first_d = EAN_FIRST[parity]
+                for i in range(6):
+                    chunk = right_bits[i*7:(i+1)*7]
+                    if chunk in EAN_R:
+                        digits += EAN_R[chunk]
+                    else:
+                        ok = False
+                        break
+                if ok:
+                    full = first_d + digits
+                    s = sum(int(full[i]) * (1 if i % 2 == 0 else 3) for i in range(12))
+                    chk = (10 - (s % 10)) % 10
+                    if chk == int(full[12]):
+                        return full
+        idx = bits_str.find("101", idx + 1)
+    return ""
+
+def decode_barcode_pil(pil_gray: PILImage.Image) -> str:
+    w, h = pil_gray.size
+    for ratio in (0.5, 0.4, 0.6, 0.3, 0.7):
+        y = int(h * ratio)
+        row = [pil_gray.getpixel((x, y)) for x in range(w)]
+        if not row:
+            continue
+        mn, mx = min(row), max(row)
+        if mx - mn < 35:
+            continue
+        thresh = (mn + mx) / 2.0
+        raw_bits = ["1" if v < thresh else "0" for v in row]
+        runs = []
+        cur = raw_bits[0]
+        cnt = 1
+        for b in raw_bits[1:]:
+            if b == cur:
+                cnt += 1
+            else:
+                runs.append((cur, cnt))
+                cur = b
+                cnt = 1
+        runs.append((cur, cnt))
+        if len(runs) < 59:
+            continue
+        for start in range(len(runs) - 58):
+            if runs[start][0] == "1":
+                mod_w = (runs[start][1] + runs[start+1][1] + runs[start+2][1]) / 3.0
+                if mod_w >= 1.0:
+                    norm = "".join(c * max(1, min(4, round(n / mod_w))) for c, n in runs[start:start+59])
+                    res = _decode_ean13_row(norm)
+                    if res:
+                        return res
+    return ""
+
 class MobilePOSDatabase:
     def __init__(self, data_dir: str):
         os.makedirs(data_dir, exist_ok=True)
@@ -367,29 +458,11 @@ class SmartPOSMobileApp(App):
         self.refresh_sales_list()
         return root
 
-    def _init_mlkit_scanner(self):
-        if hasattr(self, "mlkit_scanner"):
-            return self.mlkit_scanner
-        self.mlkit_scanner = None
-        if platform == "android":
-            try:
-                from jnius import autoclass
-                BarcodeScanning = autoclass("com.google.mlkit.vision.barcode.BarcodeScanning")
-                self.InputImage = autoclass("com.google.mlkit.vision.common.InputImage")
-                self.Bitmap = autoclass("android.graphics.Bitmap")
-                self.BitmapConfig = autoclass("android.graphics.Bitmap$Config")
-                self.ByteBuffer = autoclass("java.nio.ByteBuffer")
-                self.Tasks = autoclass("com.google.android.gms.tasks.Tasks")
-                self.mlkit_scanner = BarcodeScanning.getClient()
-            except Exception as e:
-                print("MLKit init error:", e)
-        return self.mlkit_scanner
-
     def launch_native_scanner(self, target="pos"):
         self.scan_target_mode = target
         if not self.cam_enabled:
             self.toggle_camera()
-        msg = "เปิดกล้องสแกนในแอปแล้ว ส่องบาร์โค้ดตรงกรอบภาพได้เลย"
+        msg = "เปิดกล้องสแกนในแอปแล้ว วางบาร์โค้ดให้พาดขวางตรงกลางจอ"
         if target == "stock":
             self.st_status_lbl.text = msg
         else:
@@ -498,29 +571,14 @@ class SmartPOSMobileApp(App):
             return
         try:
             w, h = tex.size
-            pixels = tex.pixels
+            pil_img = PILImage.frombytes("RGBA", (w, h), tex.pixels).convert("L")
             code = ""
-
-            if platform == "android":
-                scanner = self._init_mlkit_scanner()
-                if scanner is not None:
-                    bmp = self.Bitmap.createBitmap(w, h, self.BitmapConfig.ARGB_8888)
-                    buf = self.ByteBuffer.wrap(pixels)
-                    bmp.copyPixelsFromBuffer(buf)
-                    for rot in (0, 90, 270):
-                        img = self.InputImage.fromBitmap(bmp, rot)
-                        task = scanner.process(img)
-                        barcodes = self.Tasks.await(task)
-                        if barcodes.size() > 0:
-                            raw_val = barcodes.get(0).getRawValue()
-                            if raw_val:
-                                code = str(raw_val).strip()
-                                break
-            elif HAS_ZBAR:
-                pil_img = PILImage.frombytes("RGBA", (w, h), pixels).convert("L")
+            if HAS_ZBAR:
                 decoded = zbar_decode(pil_img) or zbar_decode(pil_img.rotate(90, expand=True))
                 if decoded:
                     code = decoded[0].data.decode("utf-8", errors="ignore").strip()
+            if not code:
+                code = decode_barcode_pil(pil_img) or decode_barcode_pil(pil_img.rotate(90, expand=True))
 
             if code:
                 now_t = time.time()
