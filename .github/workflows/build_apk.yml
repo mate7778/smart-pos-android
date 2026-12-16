@@ -20,12 +20,15 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Install system dependencies & Android build-tools 34.0.0
+      - name: Install system dependencies & link Android SDK tools
         run: |
           sudo apt-get update
           sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool libltdl-dev pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
-          yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --licenses || true
-          /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-33" "build-tools;34.0.0"
+          sudo mkdir -p /usr/local/lib/android/sdk/tools
+          sudo ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest/bin /usr/local/lib/android/sdk/tools/bin
+          sudo ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest/lib /usr/local/lib/android/sdk/tools/lib
+          yes | /usr/local/lib/android/sdk/tools/bin/sdkmanager --licenses || true
+          /usr/local/lib/android/sdk/tools/bin/sdkmanager "platform-tools" "platforms;android-33" "build-tools;34.0.0"
 
       - name: Install Buildozer & Cython
         run: |
@@ -36,7 +39,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .buildozer
-          key: ${{ runner.os }}-buildozer-v3-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v4-${{ hashFiles('buildozer.spec') }}
 
       - name: Build APK with Buildozer
         run: |
