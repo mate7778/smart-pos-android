@@ -16,6 +16,7 @@ android.ndk = 25b
 android.sdk_path = /usr/local/lib/android/sdk
 android.accept_sdk_license = True
 android.archs = arm64-v8a
+p4a.branch = 2024.01.21
 
 [buildozer]
 log_level = 2

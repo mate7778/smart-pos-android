@@ -34,13 +34,13 @@ jobs:
       - name: Install Buildozer & Cython
         run: |
           pip install --upgrade pip setuptools wheel packaging
-          pip install buildozer==1.6.0 python-for-android==2024.1.21 cython==0.29.36
+          pip install buildozer==1.5.0 cython==0.29.36
 
       - name: Cache Buildozer NDK & build directory
         uses: actions/cache@v4
         with:
           path: .buildozer
-          key: ${{ runner.os }}-buildozer-v6-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v6-py311-${{ hashFiles('buildozer.spec') }}
 
       - name: Build APK with Buildozer
         run: |
