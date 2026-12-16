@@ -17,6 +17,8 @@ android.ndk = 25b
 android.sdk_path = /usr/local/lib/android/sdk
 android.accept_sdk_license = True
 android.archs = arm64-v8a
+android.gradle_dependencies = com.google.mlkit:barcode-scanning:17.2.0
+android.enable_androidx = True
 p4a.branch = v2024.01.21
 
 [buildozer]

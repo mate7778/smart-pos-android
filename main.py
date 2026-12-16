@@ -367,46 +367,33 @@ class SmartPOSMobileApp(App):
         self.refresh_sales_list()
         return root
 
+    def _init_mlkit_scanner(self):
+        if hasattr(self, "mlkit_scanner"):
+            return self.mlkit_scanner
+        self.mlkit_scanner = None
+        if platform == "android":
+            try:
+                from jnius import autoclass
+                BarcodeScanning = autoclass("com.google.mlkit.vision.barcode.BarcodeScanning")
+                self.InputImage = autoclass("com.google.mlkit.vision.common.InputImage")
+                self.Bitmap = autoclass("android.graphics.Bitmap")
+                self.BitmapConfig = autoclass("android.graphics.Bitmap$Config")
+                self.ByteBuffer = autoclass("java.nio.ByteBuffer")
+                self.Tasks = autoclass("com.google.android.gms.tasks.Tasks")
+                self.mlkit_scanner = BarcodeScanning.getClient()
+            except Exception as e:
+                print("MLKit init error:", e)
+        return self.mlkit_scanner
+
     def launch_native_scanner(self, target="pos"):
         self.scan_target_mode = target
-        if platform != "android":
-            if target == "stock":
-                self.st_status_lbl.text = "โหมดสแกนกล้องเต็มจอใช้ได้บนมือถือ Android"
-            else:
-                self.hero_sub_lbl.text = "โหมดสแกนกล้องเต็มจอใช้ได้บนมือถือ Android"
-            return
-
-        # ปิดกล้อง Kivy ชั่วคราวก่อนเรียก Intent สแกนบาร์โค้ดของ Android เพื่อไม่ให้กล้องชนกัน
-        if self.cam_enabled:
+        if not self.cam_enabled:
             self.toggle_camera()
-
-        try:
-            from jnius import autoclass
-            Intent = autoclass("android.content.Intent")
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            Uri = autoclass("android.net.Uri")
-
-            intent = Intent("com.google.zxing.client.android.SCAN")
-            intent.putExtra("SCAN_MODE", "ONE_D_MODE,QR_CODE_MODE")
-            currentActivity = PythonActivity.mActivity
-            pm = currentActivity.getPackageManager()
-            if intent.resolveActivity(pm) is not None:
-                currentActivity.startActivityForResult(intent, 1001)
-            else:
-                # หากเครื่องยังไม่มีแอปสแกนบาร์โค้ด ZXing ให้เปิด Play Store ไปหน้าติดตั้งฟรี (Barcode Scanner)
-                msg = "เครื่องนี้ยังไม่มีตัวสแกน ZXing กำลังเปิด Play Store ให้ติดตั้ง..."
-                if target == "stock":
-                    self.st_status_lbl.text = msg
-                else:
-                    self.hero_sub_lbl.text = msg
-                market_intent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.zxing.client.android"))
-                currentActivity.startActivity(market_intent)
-        except Exception as e:
-            err = f"เปิดตัวสแกนไม่ได้: {e}"
-            if target == "stock":
-                self.st_status_lbl.text = err
-            else:
-                self.hero_sub_lbl.text = err
+        msg = "เปิดกล้องสแกนในแอปแล้ว ส่องบาร์โค้ดตรงกรอบภาพได้เลย"
+        if target == "stock":
+            self.st_status_lbl.text = msg
+        else:
+            self.hero_sub_lbl.text = msg
 
     def _on_android_activity_result(self, requestCode, resultCode, intent):
         if requestCode == 1001 and resultCode == -1 and intent is not None:
@@ -504,23 +491,43 @@ class SmartPOSMobileApp(App):
             self.hero_sub_lbl.text = f"กล้องไม่พร้อม: {e}"
 
     def _scan_camera_frame(self, dt):
-        if not self.cam_enabled or not HAS_ZBAR:
+        if not self.cam_enabled:
             return
         tex = getattr(self.camera_widget, "texture", None)
         if tex is None:
             return
         try:
             w, h = tex.size
-            pil_img = PILImage.frombytes("RGBA", (w, h), tex.pixels).convert("L")
-            decoded = zbar_decode(pil_img)
-            if not decoded:
-                decoded = zbar_decode(pil_img.rotate(90, expand=True))
-            if decoded:
-                code = decoded[0].data.decode("utf-8", errors="ignore").strip()
+            pixels = tex.pixels
+            code = ""
+
+            if platform == "android":
+                scanner = self._init_mlkit_scanner()
+                if scanner is not None:
+                    bmp = self.Bitmap.createBitmap(w, h, self.BitmapConfig.ARGB_8888)
+                    buf = self.ByteBuffer.wrap(pixels)
+                    bmp.copyPixelsFromBuffer(buf)
+                    for rot in (0, 90, 270):
+                        img = self.InputImage.fromBitmap(bmp, rot)
+                        task = scanner.process(img)
+                        barcodes = self.Tasks.await(task)
+                        if barcodes.size() > 0:
+                            raw_val = barcodes.get(0).getRawValue()
+                            if raw_val:
+                                code = str(raw_val).strip()
+                                break
+            elif HAS_ZBAR:
+                pil_img = PILImage.frombytes("RGBA", (w, h), pixels).convert("L")
+                decoded = zbar_decode(pil_img) or zbar_decode(pil_img.rotate(90, expand=True))
+                if decoded:
+                    code = decoded[0].data.decode("utf-8", errors="ignore").strip()
+
+            if code:
                 now_t = time.time()
-                if code and (code != self.last_scan_code or (now_t - self.last_scan_time) > 2.0):
+                if code != self.last_scan_code or (now_t - self.last_scan_time) > 2.0:
                     self.last_scan_code = code
                     self.last_scan_time = now_t
+                    self.scan_target_mode = "stock" if self.sm.current == "stock" else "pos"
                     self._handle_scanned_result(code)
         except Exception:
             pass
