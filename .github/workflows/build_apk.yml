@@ -20,11 +20,11 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Set up Java 11 (required by p4a v2024.01.21 Gradle)
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '11'
+          java-version: '17'
 
       - name: Install system dependencies & Android SDK tools
         run: |
@@ -48,9 +48,24 @@ jobs:
           path: .buildozer
           key: ${{ runner.os }}-buildozer-v6-py311-${{ hashFiles('buildozer.spec') }}
 
-      - name: Build APK with Buildozer
+      - name: Build APK with Buildozer (with Gradle fix & verbose log)
         run: |
+          set +e
           yes | buildozer -v android debug
+          BUILD_STATUS=$?
+          if [ $BUILD_STATUS -ne 0 ]; then
+            echo "=== Buildozer gradlew failed, patching build.gradle and retrying with full stacktrace ==="
+            DIST_DIR=".buildozer/android/platform/build-arm64-v8a/dists/smartposxp"
+            if [ -d "$DIST_DIR" ]; then
+              find "$DIST_DIR" -name "*.gradle" -exec sed -i 's/jcenter()/mavenCentral()/g' {} +
+              cd "$DIST_DIR"
+              ./gradlew assembleDebug --stacktrace --info
+              mkdir -p "$GITHUB_WORKSPACE/bin"
+              cp build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/bin/"
+            else
+              exit $BUILD_STATUS
+            fi
+          fi
 
       - name: Upload APK to GitHub Release
         uses: softprops/action-gh-release@v2
