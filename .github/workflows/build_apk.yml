@@ -25,16 +25,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool libltdl-dev pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
 
-      - name: Install Buildozer & Cython
+      - name: Install latest Buildozer & Cython
         run: |
           pip install --upgrade pip setuptools wheel packaging
-          pip install buildozer cython==0.29.36
+          pip install https://github.com/kivy/buildozer/archive/master.zip cython==0.29.36
 
       - name: Cache Buildozer global directory
         uses: actions/cache@v4
         with:
           path: .buildozer
-          key: ${{ runner.os }}-buildozer-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v2-${{ hashFiles('buildozer.spec') }}
 
       - name: Build APK with Buildozer
         run: |
