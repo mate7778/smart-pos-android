@@ -5,7 +5,7 @@ import time
 import traceback
 from datetime import datetime
 import qrcode
-from PIL import Image as PILImage, ImageOps
+from PIL import Image as PILImage
 
 from kivy.app import App
 from kivy.core.text import LabelBase
@@ -16,7 +16,7 @@ if os.path.exists("tahoma.ttf"):
 
 from kivy.clock import Clock
 from kivy.core.window import Window
-from kivy.graphics import Color, Rectangle, Line
+from kivy.graphics import Color, Rectangle, Line, PushMatrix, PopMatrix, Rotate
 from kivy.graphics.texture import Texture
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
@@ -116,170 +116,6 @@ def create_qr_texture(payload: str, size=320) -> Texture:
     tex = Texture.create(size=(size, size), colorfmt="rgba")
     tex.blit_buffer(pil_img.tobytes(), colorfmt="rgba", bufferfmt="ubyte")
     return tex
-
-
-# ==============================================================================
-# Pure-Python Multi-Angle EAN-13 / UPC-A / EAN-8 Barcode Decoder (Adaptive)
-# ==============================================================================
-EAN_L = {
-    "0001101": "0", "0011001": "1", "0010011": "2", "0111101": "3", "0100011": "4",
-    "0110001": "5", "0101111": "6", "0111011": "7", "0110111": "8", "0001011": "9"
-}
-EAN_G = {
-    "0100111": "0", "0110011": "1", "0011011": "2", "0100001": "3", "0011101": "4",
-    "0111001": "5", "0000101": "6", "0010001": "7", "0001001": "8", "0010111": "9"
-}
-EAN_R = {
-    "1110010": "0", "1100110": "1", "1101100": "2", "1000010": "3", "1011100": "4",
-    "1001110": "5", "1010000": "6", "1000100": "7", "1001000": "8", "1110100": "9"
-}
-EAN_FIRST = {
-    "LLLLLL": "0", "LLGLGG": "1", "LLGGLG": "2", "LLGGGL": "3", "LGLLGG": "4",
-    "LGGLLG": "5", "LGGGLL": "6", "LGLGLG": "7", "LGLGGL": "8", "LGGLGL": "9"
-}
-
-
-def _verify_ean13(code: str) -> bool:
-    if len(code) != 13 or not code.isdigit():
-        return False
-    s = sum(int(code[i]) * (1 if i % 2 == 0 else 3) for i in range(12))
-    return ((10 - (s % 10)) % 10) == int(code[12])
-
-
-def _verify_ean8(code: str) -> bool:
-    if len(code) != 8 or not code.isdigit():
-        return False
-    s = sum(int(code[i]) * (3 if i % 2 == 0 else 1) for i in range(7))
-    return ((10 - (s % 10)) % 10) == int(code[7])
-
-
-def _decode_bits_ean(bits_str: str) -> str:
-    # 1) EAN-13 (95 modules, 59 runs)
-    idx = bits_str.find("101")
-    while idx != -1 and idx + 95 <= len(bits_str):
-        seg = bits_str[idx:idx + 95]
-        if seg[45:50] == "01010" and seg[92:95] == "101":
-            left_bits = seg[3:45]
-            right_bits = seg[50:92]
-            parity = ""
-            digits = ""
-            ok = True
-            for i in range(6):
-                chunk = left_bits[i * 7:(i + 1) * 7]
-                if chunk in EAN_L:
-                    parity += "L"
-                    digits += EAN_L[chunk]
-                elif chunk in EAN_G:
-                    parity += "G"
-                    digits += EAN_G[chunk]
-                else:
-                    ok = False
-                    break
-            if ok and parity in EAN_FIRST:
-                first_d = EAN_FIRST[parity]
-                for i in range(6):
-                    chunk = right_bits[i * 7:(i + 1) * 7]
-                    if chunk in EAN_R:
-                        digits += EAN_R[chunk]
-                    else:
-                        ok = False
-                        break
-                if ok and _verify_ean13(first_d + digits):
-                    return first_d + digits
-        idx = bits_str.find("101", idx + 1)
-
-    # 2) EAN-8 (67 modules, 43 runs)
-    idx = bits_str.find("101")
-    while idx != -1 and idx + 67 <= len(bits_str):
-        seg = bits_str[idx:idx + 67]
-        if seg[31:36] == "01010" and seg[64:67] == "101":
-            left_bits = seg[3:31]
-            right_bits = seg[36:64]
-            digits = ""
-            ok = True
-            for i in range(4):
-                c = left_bits[i * 7:(i + 1) * 7]
-                if c in EAN_L:
-                    digits += EAN_L[c]
-                else:
-                    ok = False
-                    break
-            if ok:
-                for i in range(4):
-                    c = right_bits[i * 7:(i + 1) * 7]
-                    if c in EAN_R:
-                        digits += EAN_R[c]
-                    else:
-                        ok = False
-                        break
-            if ok and _verify_ean8(digits):
-                return digits
-        idx = bits_str.find("101", idx + 1)
-    return ""
-
-
-def _scan_1d_row(row_vals) -> str:
-    n = len(row_vals)
-    if n < 120:
-        return ""
-    # Adaptive window thresholding เพื่อสู้กับแสงสะท้อนบนซองสินค้า
-    win = max(24, n // 12)
-    raw_bits = []
-    for i in range(n):
-        s = max(0, i - win)
-        e = min(n, i + win)
-        sub = row_vals[s:e]
-        mn, mx = min(sub), max(sub)
-        if mx - mn < 22:
-            raw_bits.append("0")
-        else:
-            raw_bits.append("1" if row_vals[i] < (mn + mx) * 0.52 else "0")
-
-    runs = []
-    cur = raw_bits[0]
-    cnt = 1
-    for b in raw_bits[1:]:
-        if b == cur:
-            cnt += 1
-        else:
-            runs.append((cur, cnt))
-            cur = b
-            cnt = 1
-    runs.append((cur, cnt))
-
-    if len(runs) < 43:
-        return ""
-
-    for start in range(len(runs) - 42):
-        if runs[start][0] == "1":
-            mod_w = (runs[start][1] + runs[start + 1][1] + runs[start + 2][1]) / 3.0
-            if 1.0 <= mod_w <= 25.0:
-                end_idx = min(len(runs), start + 60)
-                norm = "".join(c * max(1, min(4, round(cnt_v / mod_w))) for c, cnt_v in runs[start:end_idx])
-                res = _decode_bits_ean(norm)
-                if res:
-                    return res
-    return ""
-
-
-def decode_barcode_pil(pil_gray: PILImage.Image) -> str:
-    # ปรับ contrast อัตโนมัติและเช็กทั้งแนวนอน + หมุน 90 องศา + กลับซ้ายขวา (Mirror ของกล้อง Kivy)
-    enhanced = ImageOps.autocontrast(pil_gray, cutoff=2)
-    candidates = [
-        enhanced,
-        enhanced.rotate(90, expand=True),
-        ImageOps.mirror(enhanced),
-        ImageOps.mirror(enhanced.rotate(90, expand=True)),
-    ]
-    for img in candidates:
-        w, h = img.size
-        for ratio in (0.50, 0.45, 0.55, 0.40, 0.60):
-            y = int(h * ratio)
-            row = [img.getpixel((x, y)) for x in range(w)]
-            res = _scan_1d_row(row)
-            if res:
-                return res
-    return ""
 
 
 class MobilePOSDatabase:
@@ -469,6 +305,7 @@ class SmartPOSMobileApp(App):
         self.torch_on = False
         self.scan_target_mode = "pos"
         self.scanner_popup = None
+        self.cam_rotation_offset = 0  # กดปุ่มหมุนภาพเพิ่มได้หากบางรุ่นเอียงไม่ตรง
 
         if platform == "android":
             try:
@@ -495,8 +332,8 @@ class SmartPOSMobileApp(App):
         header.add_widget(self.cam_toggle_btn)
         root.add_widget(header)
 
-        # ใช้ความละเอียด HD (1280x720) เพื่อให้เส้นบาร์โค้ดคมชัด
         self.camera_widget = Camera(resolution=(1280, 720), play=False)
+        self._bind_camera_orientation_fix()
 
         self.sm = ScreenManager()
         self.sm.add_widget(self._build_pos_screen())
@@ -526,12 +363,63 @@ class SmartPOSMobileApp(App):
         Window.bind(size=self.on_window_resize)
         Clock.schedule_once(lambda dt: self.on_window_resize(Window, Window.size), 0.1)
 
-        Clock.schedule_interval(self._scan_camera_frame, 0.25)
+        Clock.schedule_interval(self._scan_camera_frame, 0.20)
         self.refresh_cart_ui()
         self.refresh_stock_list()
         self.refresh_member_list()
         self.refresh_sales_list()
         return root
+
+    def _bind_camera_orientation_fix(self):
+        # หมุนภาพกล้อง Kivy บน Android ให้ตั้งตรงตามหน้าจอมือถือ (แก้ปัญหากล้องตะแคง/สลับทิศ)
+        with self.camera_widget.canvas.before:
+            PushMatrix()
+            self.cam_rot = Rotate(angle=0, origin=self.camera_widget.center)
+        with self.camera_widget.canvas.after:
+            PopMatrix()
+
+        def update_cam_rot(*_):
+            self.cam_rot.origin = self.camera_widget.center
+            if platform == "android":
+                is_portrait = Window.height >= Window.width
+                base_angle = -90 if is_portrait else 0
+                self.cam_rot.angle = (base_angle + self.cam_rotation_offset) % 360
+            else:
+                self.cam_rot.angle = self.cam_rotation_offset % 360
+
+        self.camera_widget.bind(pos=update_cam_rot, size=update_cam_rot)
+        Window.bind(size=update_cam_rot)
+        self._update_cam_rot_fn = update_cam_rot
+
+    def _rotate_camera_90(self, *_):
+        self.cam_rotation_offset = (self.cam_rotation_offset + 90) % 360
+        if hasattr(self, "_update_cam_rot_fn"):
+            self._update_cam_rot_fn()
+
+    def _init_gms_barcode_detector(self):
+        if hasattr(self, "gms_detector"):
+            return self.gms_detector
+        self.gms_detector = None
+        if platform == "android":
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                BarcodeDetectorBuilder = autoclass("com.google.android.gms.vision.barcode.BarcodeDetector$Builder")
+                FrameBuilder = autoclass("com.google.android.gms.vision.Frame$Builder")
+                self.Bitmap = autoclass("android.graphics.Bitmap")
+                self.BitmapConfig = autoclass("android.graphics.Bitmap$Config")
+                self.ByteBuffer = autoclass("java.nio.ByteBuffer")
+                self.FrameBuilder = FrameBuilder
+
+                ctx = PythonActivity.mActivity.getApplicationContext()
+                detector = BarcodeDetectorBuilder(ctx).build()
+                if detector.isOperational():
+                    self.gms_detector = detector
+                else:
+                    print("GMS BarcodeDetector not operational yet")
+            except Exception as e:
+                print("GMS Vision init error:", e)
+        return self.gms_detector
 
     def _enable_android_autofocus(self, torch=False):
         if platform != "android":
@@ -563,12 +451,12 @@ class SmartPOSMobileApp(App):
     def _trigger_tap_focus(self, *_):
         self._enable_android_autofocus(torch=self.torch_on)
         if hasattr(self, "popup_scan_status"):
-            self.popup_scan_status.text = "กำลังโฟกัสกล้องใหม่... วางบาร์โค้ดให้ตรงเส้นสีแดง"
+            self.popup_scan_status.text = "กำลังโฟกัสกล้องใหม่... วางบาร์โค้ดตรงเส้นสีแดง"
 
     def _toggle_torch(self, btn):
         self.torch_on = not self.torch_on
         self._enable_android_autofocus(torch=self.torch_on)
-        btn.text = "ปิดแฟลช" if self.torch_on else "เปิดแฟลช"
+        btn.text = "ปิดแฟลช" if self.torch_on else "แฟลช"
         btn.background_color = C_XP_ORANGE if self.torch_on else C_XP_BLUE
 
     def _play_beep_and_vibrate(self):
@@ -588,7 +476,6 @@ class SmartPOSMobileApp(App):
         if self.scanner_popup is not None:
             return
 
-        # ย้ายกล้องเข้าสู่หน้าต่างสแกนขนาดใหญ่เต็มตา
         if self.camera_widget.parent:
             self.camera_widget.parent.remove_widget(self.camera_widget)
 
@@ -601,7 +488,6 @@ class SmartPOSMobileApp(App):
         self.camera_widget.pos_hint = {"x": 0, "y": 0}
         cam_stage.add_widget(self.camera_widget)
 
-        # วาดเส้นเล็งสีแดงตรงกลางจอเพื่อให้วางบาร์โค้ดตรงแนวสแกน
         guide_overlay = FloatLayout(size_hint=(1, 1), pos_hint={"x": 0, "y": 0})
         with guide_overlay.canvas:
             Color(1, 0.1, 0.1, 0.9)
@@ -617,28 +503,32 @@ class SmartPOSMobileApp(App):
         root_box.add_widget(cam_stage)
 
         self.popup_scan_status = Label(
-            text="วางบาร์โค้ดให้เส้นสีแดงพาดผ่านทุกแท่ง (แตะปุ่มโฟกัสหากภาพเบลอ)",
+            text="ส่องบาร์โค้ดให้ตรงเส้นแดง (กด 'หมุนจอ' หากภาพยังตะแคง)",
             font_size=dp(12), bold=True, color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(26)
         )
         root_box.add_widget(self.popup_scan_status)
 
-        ctrl_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(6))
-        focus_b = xp_button("โฟกัสใหม่", bg=C_XP_GREEN, fg=C_WHITE, font_size=13)
+        ctrl_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
+        focus_b = xp_button("โฟกัส", bg=C_XP_GREEN, fg=C_WHITE, font_size=12)
         focus_b.bind(on_release=self._trigger_tap_focus)
 
-        flash_b = xp_button("เปิดแฟลช", bg=C_XP_BLUE, fg=C_WHITE, font_size=13)
+        rot_b = xp_button("หมุนภาพ", bg=C_XP_DARK_BLUE, fg=C_WHITE, font_size=12)
+        rot_b.bind(on_release=self._rotate_camera_90)
+
+        flash_b = xp_button("แฟลช", bg=C_XP_BLUE, fg=C_WHITE, font_size=12)
         flash_b.bind(on_release=lambda inst: self._toggle_torch(inst))
 
-        close_b = xp_button("ปิดกล้อง", bg=C_DANGER, fg=C_WHITE, font_size=13)
+        close_b = xp_button("ปิด", bg=C_DANGER, fg=C_WHITE, font_size=12, size_hint_x=0.7)
         ctrl_row.add_widget(focus_b)
+        ctrl_row.add_widget(rot_b)
         ctrl_row.add_widget(flash_b)
         ctrl_row.add_widget(close_b)
         root_box.add_widget(ctrl_row)
 
         pop = Popup(
-            title="สแกนบาร์โค้ด (วางให้พาดเส้นสีแดง)",
+            title="สแกนบาร์โค้ด (Google Vision Scanner)",
             content=root_box,
-            size_hint=(0.94, 0.82),
+            size_hint=(0.94, 0.84),
             auto_dismiss=False
         )
         self.scanner_popup = pop
@@ -666,6 +556,8 @@ class SmartPOSMobileApp(App):
         self.cam_enabled = True
         try:
             self.camera_widget.play = True
+            if hasattr(self, "_update_cam_rot_fn"):
+                Clock.schedule_once(lambda dt: self._update_cam_rot_fn(), 0.1)
             Clock.schedule_once(lambda dt: self._enable_android_autofocus(torch=False), 0.6)
             Clock.schedule_once(lambda dt: self._enable_android_autofocus(torch=False), 1.5)
         except Exception as e:
@@ -676,7 +568,6 @@ class SmartPOSMobileApp(App):
 
     def _handle_scanned_result(self, code):
         self._play_beep_and_vibrate()
-        # ปิดหน้าต่างกล้องใหญ่อัตโนมัติเมื่อสแกนติด แล้วส่งรหัสเข้าหน้าจอทันที
         if self.scanner_popup is not None:
             pop = self.scanner_popup
             self.cam_enabled = False
@@ -760,14 +651,27 @@ class SmartPOSMobileApp(App):
             return
         try:
             w, h = tex.size
-            pil_img = PILImage.frombytes("RGBA", (w, h), tex.pixels).convert("L")
+            pixels = tex.pixels
             code = ""
-            if HAS_ZBAR:
+
+            if platform == "android":
+                detector = self._init_gms_barcode_detector()
+                if detector is not None:
+                    bmp = self.Bitmap.createBitmap(w, h, self.BitmapConfig.ARGB_8888)
+                    buf = self.ByteBuffer.wrap(pixels)
+                    bmp.copyPixelsFromBuffer(buf)
+                    # Google Vision BarcodeDetector อ่านได้ทั้งแนวนอน แนวตั้ง และกลับหัวอัตโนมัติ
+                    frame = self.FrameBuilder().setBitmap(bmp).build()
+                    barcodes = detector.detect(frame)
+                    if barcodes.size() > 0:
+                        bc = barcodes.valueAt(0)
+                        if bc and bc.rawValue:
+                            code = str(bc.rawValue).strip()
+            elif HAS_ZBAR:
+                pil_img = PILImage.frombytes("RGBA", (w, h), pixels).convert("L")
                 decoded = zbar_decode(pil_img) or zbar_decode(pil_img.rotate(90, expand=True))
                 if decoded:
                     code = decoded[0].data.decode("utf-8", errors="ignore").strip()
-            if not code:
-                code = decode_barcode_pil(pil_img)
 
             if code:
                 now_t = time.time()
@@ -784,7 +688,6 @@ class SmartPOSMobileApp(App):
 
         self.pos_left_col = BoxLayout(orientation="vertical", spacing=dp(4))
 
-        # การ์ดแสดงสินค้าล่าสุด + ปุ่มเปิดหน้าต่างสแกนขนาดใหญ่
         self.pos_hero_box = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(2), size_hint_y=None, height=dp(96))
         apply_bg(self.pos_hero_box, C_WHITE)
         self.hero_title_lbl = Label(
@@ -807,7 +710,6 @@ class SmartPOSMobileApp(App):
         self.pos_hero_box.add_widget(self.hero_price_lbl)
         self.pos_left_col.add_widget(self.pos_hero_box)
 
-        # ซ่อนช่องกล้องจิ๋วไว้ (ย้ายกล้องไปแสดงใหญ่เต็มตาใน Popup เมื่อกดสแกน)
         self.pos_cam_holder = BoxLayout(size_hint_y=None, height=0)
 
         scan_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(4))

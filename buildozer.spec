@@ -17,6 +17,7 @@ android.ndk = 25b
 android.sdk_path = /usr/local/lib/android/sdk
 android.accept_sdk_license = True
 android.archs = arm64-v8a
+android.gradle_dependencies = com.google.android.gms:play-services-vision:20.1.3
 p4a.branch = v2024.01.21
 
 [buildozer]
