@@ -2,6 +2,7 @@ import os
 import csv
 import sqlite3
 import time
+import traceback
 from datetime import datetime
 import qrcode
 from PIL import Image as PILImage
@@ -9,8 +10,10 @@ from PIL import Image as PILImage
 from kivy.app import App
 from kivy.core.text import LabelBase
 from kivy.config import Config
-Config.set('kivy', 'default_font', ['Tahoma', 'tahoma.ttf', 'tahoma.ttf', 'tahoma.ttf', 'tahoma.ttf'])
-LabelBase.register(name='Roboto', fn_regular='tahoma.ttf', fn_bold='tahoma.ttf')
+if os.path.exists("tahoma.ttf"):
+    Config.set("kivy", "default_font", ["Tahoma", "tahoma.ttf", "tahoma.ttf", "tahoma.ttf", "tahoma.ttf"])
+    LabelBase.register(name="Roboto", fn_regular="tahoma.ttf", fn_bold="tahoma.ttf")
+
 from kivy.clock import Clock
 from kivy.core.window import Window
 from kivy.graphics import Color, Rectangle
@@ -35,18 +38,18 @@ except ImportError:
 try:
     from pyzbar.pyzbar import decode as zbar_decode
     HAS_ZBAR = True
-except Exception:
+except Exception as e:
+    print("ZBar import warning:", e)
     HAS_ZBAR = False
 
-# โทนสี Windows XP Classic (RGBA 0-1)
-C_BG_MAIN = (0.925, 0.914, 0.847, 1)      # #ECE9D8
-C_BG_CARD = (0.961, 0.957, 0.918, 1)      # #F5F4EA
-C_BG_ELEV = (0.847, 0.824, 0.741, 1)      # #D8D2BD
-C_XP_BLUE = (0.000, 0.329, 0.890, 1)      # #0054E3
-C_XP_DARK_BLUE = (0.000, 0.200, 0.600, 1) # #003399
-C_XP_GREEN = (0.235, 0.604, 0.243, 1)     # #3C9A3E
-C_XP_ORANGE = (0.898, 0.404, 0.090, 1)    # #E56717
-C_DANGER = (0.776, 0.157, 0.157, 1)       # #C62828
+C_BG_MAIN = (0.925, 0.914, 0.847, 1)
+C_BG_CARD = (0.961, 0.957, 0.918, 1)
+C_BG_ELEV = (0.847, 0.824, 0.741, 1)
+C_XP_BLUE = (0.000, 0.329, 0.890, 1)
+C_XP_DARK_BLUE = (0.000, 0.200, 0.600, 1)
+C_XP_GREEN = (0.235, 0.604, 0.243, 1)
+C_XP_ORANGE = (0.898, 0.404, 0.090, 1)
+C_DANGER = (0.776, 0.157, 0.157, 1)
 C_WHITE = (1, 1, 1, 1)
 C_BLACK = (0, 0, 0, 1)
 C_YELLOW = (1, 1, 0, 1)
@@ -56,9 +59,6 @@ POINTS_PER_BAHT = 25
 POINTS_PER_DISCOUNT_BAHT = 10
 
 
-# ==========================================
-# PromptPay EMVCo & Standard QR Generator
-# ==========================================
 def crc16_ccitt(data: bytes) -> str:
     crc = 0xFFFF
     for b in data:
@@ -110,17 +110,14 @@ def create_qr_texture(payload: str, size=320) -> Texture:
     qr.add_data(payload)
     qr.make(fit=True)
     pil_img = qr.make_image(fill_color="black", back_color="white").convert("RGBA")
-    pil_img = pil_img.resize((size, size), PILImage.Resampling.NEAREST)
-    pil_img = pil_img.transpose(PILImage.Transpose.FLIP_TOP_BOTTOM)
+    pil_img = pil_img.resize((size, size), PILImage.NEAREST)
+    pil_img = pil_img.transpose(PILImage.FLIP_TOP_BOTTOM)
 
     tex = Texture.create(size=(size, size), colorfmt="rgba")
     tex.blit_buffer(pil_img.tobytes(), colorfmt="rgba", bufferfmt="ubyte")
     return tex
 
 
-# ==========================================
-# SQLite Local Database (Embedded in Phone)
-# ==========================================
 class MobilePOSDatabase:
     def __init__(self, data_dir: str):
         os.makedirs(data_dir, exist_ok=True)
@@ -258,9 +255,6 @@ class MobilePOSDatabase:
         return cur.fetchall()
 
 
-# ==========================================
-# Helper UI Widgets (Windows XP Retro Style)
-# ==========================================
 def apply_bg(widget, rgba):
     with widget.canvas.before:
         Color(*rgba)
@@ -270,7 +264,7 @@ def apply_bg(widget, rgba):
 
 
 def xp_button(text, bg=C_BG_ELEV, fg=C_BLACK, font_size=14, bold=True, **kwargs):
-    btn = Button(
+    return Button(
         text=text,
         background_normal="",
         background_color=bg,
@@ -279,7 +273,6 @@ def xp_button(text, bg=C_BG_ELEV, fg=C_BLACK, font_size=14, bold=True, **kwargs)
         bold=bold,
         **kwargs
     )
-    return btn
 
 
 def xp_input(hint="", multiline=False, font_size=15, **kwargs):
@@ -296,9 +289,6 @@ def xp_input(hint="", multiline=False, font_size=15, **kwargs):
     )
 
 
-# ==========================================
-# Main Mobile App
-# ==========================================
 class SmartPOSMobileApp(App):
     def build(self):
         self.title = "Smart POS XP Mobile"
@@ -327,7 +317,6 @@ class SmartPOSMobileApp(App):
         root = BoxLayout(orientation="vertical")
         apply_bg(root, C_BG_MAIN)
 
-        # XP Blue Header Bar
         header = BoxLayout(size_hint_y=None, height=dp(48), padding=[dp(10), dp(4)])
         apply_bg(header, C_XP_BLUE)
         header.add_widget(Label(
@@ -339,7 +328,8 @@ class SmartPOSMobileApp(App):
         header.add_widget(self.cam_toggle_btn)
         root.add_widget(header)
 
-        # Screen Manager (4 Screens)
+        self.camera_widget = Camera(resolution=(640, 480), play=False)
+
         self.sm = ScreenManager()
         self.sm.add_widget(self._build_pos_screen())
         self.sm.add_widget(self._build_stock_screen())
@@ -347,7 +337,8 @@ class SmartPOSMobileApp(App):
         self.sm.add_widget(self._build_report_screen())
         root.add_widget(self.sm)
 
-        # XP Taskbar Bottom Navigation
+        self.pos_cam_holder.add_widget(self.camera_widget)
+
         nav = GridLayout(cols=4, size_hint_y=None, height=dp(52), spacing=dp(2), padding=dp(2))
         apply_bg(nav, C_XP_DARK_BLUE)
         nav_items = [
@@ -371,11 +362,19 @@ class SmartPOSMobileApp(App):
         self.refresh_sales_list()
         return root
 
+    def _attach_camera_to(self, holder):
+        if self.camera_widget.parent:
+            self.camera_widget.parent.remove_widget(self.camera_widget)
+        holder.add_widget(self.camera_widget)
+
     def switch_screen(self, screen_name):
         self.sm.current = screen_name
         for name, btn in self.nav_buttons.items():
             btn.background_color = C_XP_GREEN if name == screen_name else C_XP_BLUE
-        if screen_name == "stock":
+        if screen_name == "pos":
+            self._attach_camera_to(self.pos_cam_holder)
+        elif screen_name == "stock":
+            self._attach_camera_to(self.stock_cam_holder)
             self.refresh_stock_list()
         elif screen_name == "members":
             self.refresh_member_list()
@@ -389,13 +388,16 @@ class SmartPOSMobileApp(App):
             if self.cam_enabled:
                 self.cam_toggle_btn.text = "ปิดกล้อง"
                 self.cam_toggle_btn.background_color = C_DANGER
-                self.hero_sub_lbl.text = "กำลังส่องกล้องสแกนบาร์โค้ด..."
+                zbar_msg = "พร้อมอ่านบาร์โค้ด" if HAS_ZBAR else "(โหมดดูภาพ - ไม่พบ ZBar)"
+                self.hero_sub_lbl.text = f"กำลังส่องกล้อง... {zbar_msg}"
+                self.st_status_lbl.text = f"ส่องบาร์โค้ดเข้าช่องรหัสอัตโนมัติ {zbar_msg}"
             else:
                 self.cam_toggle_btn.text = "เปิดกล้อง"
                 self.cam_toggle_btn.background_color = C_XP_GREEN
                 self.hero_sub_lbl.text = "กด 'เปิดกล้อง' ด้านบน หรือกรอกรหัสสินค้า"
+                self.st_status_lbl.text = "กด 'เปิดกล้อง' ด้านบนเพื่อสแกนรหัสสินค้า"
         except Exception as e:
-            self.hero_sub_lbl.text = f"กล้องไม่พร้อมใช้งาน: {e}"
+            self.hero_sub_lbl.text = f"กล้องไม่พร้อม: {e}"
 
     def _scan_camera_frame(self, dt):
         if not self.cam_enabled or not HAS_ZBAR:
@@ -407,6 +409,8 @@ class SmartPOSMobileApp(App):
             w, h = tex.size
             pil_img = PILImage.frombytes("RGBA", (w, h), tex.pixels).convert("L")
             decoded = zbar_decode(pil_img)
+            if not decoded:
+                decoded = zbar_decode(pil_img.rotate(90, expand=True))
             if decoded:
                 code = decoded[0].data.decode("utf-8", errors="ignore").strip()
                 now_t = time.time()
@@ -415,23 +419,26 @@ class SmartPOSMobileApp(App):
                     self.last_scan_time = now_t
                     if self.sm.current == "stock":
                         self.st_sku_in.text = code
-                        self.st_status_lbl.text = f"ดึงรหัสจากกล้อง: {code}"
+                        existing = self.db.get_product(code)
+                        if existing:
+                            self.st_name_in.text = existing[1]
+                            self.st_price_in.text = f"{existing[3]:.2f}"
+                            self.st_status_lbl.text = f"พบรหัสเดิม: {code} (แก้ไขได้เลย)"
+                        else:
+                            self.st_status_lbl.text = f"สแกนรหัสใหม่สำเร็จ: {code}"
                     else:
                         self.process_barcode(code)
         except Exception:
             pass
 
-    # ==========================================
-    # Screen 1: คิดเงิน (POS)
-    # ==========================================
     def _build_pos_screen(self):
         scr = Screen(name="pos")
         layout = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
 
-        # Camera + Hero Status
-        top_box = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(115), spacing=dp(6))
-        self.camera_widget = Camera(resolution=(640, 480), play=False, size_hint_x=0.38)
-        top_box.add_widget(self.camera_widget)
+        top_box = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(120), spacing=dp(6))
+        self.pos_cam_holder = BoxLayout(size_hint_x=0.40)
+        apply_bg(self.pos_cam_holder, C_BLACK)
+        top_box.add_widget(self.pos_cam_holder)
 
         hero_box = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(4))
         apply_bg(hero_box, C_WHITE)
@@ -456,7 +463,6 @@ class SmartPOSMobileApp(App):
         top_box.add_widget(hero_box)
         layout.add_widget(top_box)
 
-        # Manual Barcode Row
         scan_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
         self.pos_sku_in = xp_input(hint="รหัสบาร์โค้ด เช่น 8850123456789")
         self.pos_sku_in.bind(on_text_validate=self.on_manual_scan)
@@ -466,7 +472,6 @@ class SmartPOSMobileApp(App):
         scan_row.add_widget(scan_btn)
         layout.add_widget(scan_row)
 
-        # Member & Redeem Row
         mem_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(4))
         self.pos_mem_in = xp_input(hint="เบอร์สมาชิก 10 หลัก", font_size=13)
         mem_btn = xp_button("สมาชิก", bg=C_XP_BLUE, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(70))
@@ -484,7 +489,6 @@ class SmartPOSMobileApp(App):
         )
         layout.add_widget(self.pos_mem_status)
 
-        # Cart Scroll Area
         scroll = ScrollView()
         apply_bg(scroll, C_WHITE)
         self.cart_list = GridLayout(cols=1, size_hint_y=None, spacing=dp(4), padding=dp(6))
@@ -492,7 +496,6 @@ class SmartPOSMobileApp(App):
         scroll.add_widget(self.cart_list)
         layout.add_widget(scroll)
 
-        # Grand Total Bar
         total_bar = BoxLayout(size_hint_y=None, height=dp(46), padding=[dp(10), dp(4)])
         apply_bg(total_bar, C_XP_DARK_BLUE)
         self.pos_summary_lbl = Label(
@@ -505,7 +508,6 @@ class SmartPOSMobileApp(App):
         total_bar.add_widget(self.pos_total_lbl)
         layout.add_widget(total_bar)
 
-        # Checkout Buttons
         act_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(6))
         cash_btn = xp_button("เงินสด (Cash)", bg=C_XP_GREEN, fg=C_WHITE, font_size=14)
         cash_btn.bind(on_release=lambda *_: self.open_checkout_popup("CASH"))
@@ -621,109 +623,112 @@ class SmartPOSMobileApp(App):
         self.hero_price_lbl.text = "0.00 บาท"
         self.refresh_cart_ui()
 
-    # ==========================================
-    # Checkout Popup (Cash & Standard Plain QR)
-    # ==========================================
     def open_checkout_popup(self, mode="CASH"):
-        subtotal, qty, disc, grand = self.get_totals()
-        if qty <= 0 and grand <= 0:
-            return
+        try:
+            subtotal, qty, disc, grand = self.get_totals()
+            if qty <= 0 and grand <= 0:
+                self.hero_sub_lbl.text = "กรุณาเพิ่มสินค้าลงตะกร้าก่อนชำระเงิน"
+                return
 
-        content = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
-        apply_bg(content, C_BG_MAIN)
+            content = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
+            apply_bg(content, C_BG_MAIN)
 
-        content.add_widget(Label(
-            text=f"ยอดสุทธิ: {grand:,.2f} บาท", font_size=dp(22), bold=True,
-            color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(40)
-        ))
-
-        if mode == "QR":
-            pp_id = self.db.get_setting("promptpay_id", "0812345678")
-            payload = generate_promptpay_payload(pp_id, grand)
-            qr_tex = create_qr_texture(payload, size=340)
-            qr_img = Image(texture=qr_tex, size_hint=(1, 1))
-            content.add_widget(qr_img)
             content.add_widget(Label(
-                text=f"PromptPay: {pp_id} | สแกนจ่ายได้ทุกธนาคาร",
-                font_size=dp(13), bold=True, color=C_BLACK, size_hint_y=None, height=dp(28)
+                text=f"ยอดสุทธิ: {grand:,.2f} บาท", font_size=dp(22), bold=True,
+                color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(40)
             ))
-            cash_in = None
-        else:
-            content.add_widget(Label(
-                text="รับเงินสดมา (เว้นว่าง = จ่ายพอดี):", font_size=dp(14), color=C_BLACK,
-                size_hint_y=None, height=dp(28)
-            ))
-            cash_in = xp_input(hint=f"{grand:.2f}", font_size=20, size_hint_y=None, height=dp(48))
-            content.add_widget(cash_in)
-            change_lbl = Label(
-                text="เงินทอน: 0.00 บาท", font_size=dp(20), bold=True,
-                color=C_XP_GREEN, size_hint_y=None, height=dp(40)
-            )
-            content.add_widget(change_lbl)
 
-            def on_cash_type(inst, val):
-                try:
-                    c = float(val.strip() or grand)
-                    diff = c - grand
-                    if diff >= 0:
-                        change_lbl.text = f"เงินทอน: {diff:,.2f} บาท"
-                        change_lbl.color = C_XP_GREEN
-                    else:
-                        change_lbl.text = f"ยังขาดอีก: {abs(diff):,.2f} บาท"
-                        change_lbl.color = C_DANGER
-                except ValueError:
-                    change_lbl.text = "กรอกตัวเลขเท่านั้น"
-
-            cash_in.bind(text=on_cash_type)
-
-        pop = Popup(
-            title="ชำระเงิน (Checkout)",
-            content=content,
-            size_hint=(0.92, 0.78),
-            auto_dismiss=False
-        )
-
-        def confirm_pay(*_):
             if mode == "QR":
-                cash_val = grand
-                pay_label = "PROMPTPAY-QR"
+                pp_id = self.db.get_setting("promptpay_id", "0812345678")
+                payload = generate_promptpay_payload(pp_id, grand)
+                qr_tex = create_qr_texture(payload, size=340)
+                qr_img = Image(texture=qr_tex, size_hint=(1, 1))
+                content.add_widget(qr_img)
+                content.add_widget(Label(
+                    text=f"PromptPay: {pp_id} | สแกนจ่ายได้ทุกธนาคาร",
+                    font_size=dp(13), bold=True, color=C_BLACK, size_hint_y=None, height=dp(28)
+                ))
+                cash_in = None
             else:
-                raw = cash_in.text.strip()
-                try:
-                    cash_val = float(raw) if raw else grand
-                except ValueError:
-                    return
-                if cash_val < grand - 0.001:
-                    return
-                pay_label = "CASH"
+                content.add_widget(Label(
+                    text="รับเงินสดมา (เว้นว่าง = จ่ายพอดี):", font_size=dp(14), color=C_BLACK,
+                    size_hint_y=None, height=dp(28)
+                ))
+                cash_in = xp_input(hint=f"{grand:.2f}", font_size=20, size_hint_y=None, height=dp(48))
+                content.add_widget(cash_in)
+                change_lbl = Label(
+                    text="เงินทอน: 0.00 บาท", font_size=dp(20), bold=True,
+                    color=C_XP_GREEN, size_hint_y=None, height=dp(40)
+                )
+                content.add_widget(change_lbl)
 
-            change_val = max(0.0, cash_val - grand)
-            self.receipt_counter += 1
-            rc_no = f"RC-{datetime.now().strftime('%y%m%d')}-{self.receipt_counter:05d}"
+                def on_cash_type(inst, val):
+                    try:
+                        c = float(val.strip() or grand)
+                        diff = c - grand
+                        if diff >= 0:
+                            change_lbl.text = f"เงินทอน: {diff:,.2f} บาท"
+                            change_lbl.color = C_XP_GREEN
+                        else:
+                            change_lbl.text = f"ยังขาดอีก: {abs(diff):,.2f} บาท"
+                            change_lbl.color = C_DANGER
+                    except ValueError:
+                        change_lbl.text = "กรอกตัวเลขเท่านั้น"
 
-            mem_phone = self.active_member[0] if self.active_member else ""
-            mem_name = self.active_member[1] if self.active_member else ""
-            used_pts = self.redeemed_points
-            earned_pts = int(grand // POINTS_PER_BAHT) if mem_phone else 0
-            new_pts = 0
-            if mem_phone:
-                new_pts = self.db.update_member_points_delta(mem_phone, earned_pts - used_pts)
+                cash_in.bind(text=on_cash_type)
 
-            self.db.save_sale(rc_no, mem_phone, qty, disc, grand, pay_label, cash_val, change_val)
-            items_snap = dict(self.cart)
-            pop.dismiss()
-            self.clear_cart()
-            self.show_receipt_popup(rc_no, items_snap, subtotal, disc, grand, pay_label, cash_val, change_val, mem_phone, mem_name, used_pts, earned_pts, new_pts)
+            pop = Popup(
+                title="ชำระเงิน (Checkout)",
+                content=content,
+                size_hint=(0.92, 0.78),
+                auto_dismiss=False
+            )
 
-        btn_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
-        ok_b = xp_button("ยืนยันชำระเงิน", bg=C_XP_GREEN, fg=C_WHITE, font_size=15)
-        ok_b.bind(on_release=confirm_pay)
-        cancel_b = xp_button("ยกเลิก", bg=C_DANGER, fg=C_WHITE, font_size=14, size_hint_x=0.4)
-        cancel_b.bind(on_release=pop.dismiss)
-        btn_row.add_widget(ok_b)
-        btn_row.add_widget(cancel_b)
-        content.add_widget(btn_row)
-        pop.open()
+            def confirm_pay(*_):
+                if mode == "QR":
+                    cash_val = grand
+                    pay_label = "PROMPTPAY-QR"
+                else:
+                    raw = cash_in.text.strip()
+                    try:
+                        cash_val = float(raw) if raw else grand
+                    except ValueError:
+                        return
+                    if cash_val < grand - 0.001:
+                        return
+                    pay_label = "CASH"
+
+                change_val = max(0.0, cash_val - grand)
+                self.receipt_counter += 1
+                rc_no = f"RC-{datetime.now().strftime('%y%m%d')}-{self.receipt_counter:05d}"
+
+                mem_phone = self.active_member[0] if self.active_member else ""
+                mem_name = self.active_member[1] if self.active_member else ""
+                used_pts = self.redeemed_points
+                earned_pts = int(grand // POINTS_PER_BAHT) if mem_phone else 0
+                new_pts = 0
+                if mem_phone:
+                    new_pts = self.db.update_member_points_delta(mem_phone, earned_pts - used_pts)
+
+                self.db.save_sale(rc_no, mem_phone, qty, disc, grand, pay_label, cash_val, change_val)
+                items_snap = dict(self.cart)
+                pop.dismiss()
+                self.clear_cart()
+                self.show_receipt_popup(rc_no, items_snap, subtotal, disc, grand, pay_label, cash_val, change_val, mem_phone, mem_name, used_pts, earned_pts, new_pts)
+
+            btn_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
+            ok_b = xp_button("ยืนยันชำระเงิน", bg=C_XP_GREEN, fg=C_WHITE, font_size=15)
+            ok_b.bind(on_release=confirm_pay)
+            cancel_b = xp_button("ยกเลิก", bg=C_DANGER, fg=C_WHITE, font_size=14, size_hint_x=0.4)
+            cancel_b.bind(on_release=pop.dismiss)
+            btn_row.add_widget(ok_b)
+            btn_row.add_widget(cancel_b)
+            content.add_widget(btn_row)
+            pop.open()
+        except Exception as e:
+            self.hero_title_lbl.text = "QR/Checkout Error"
+            self.hero_sub_lbl.text = str(e)
+            traceback.print_exc()
 
     def show_receipt_popup(self, rc_no, items_snap, subtotal, disc, grand, method, cash, change, mem_phone, mem_name, used_pts, earned_pts, new_pts):
         store = self.db.get_setting("store_name", "XP MOBILE POS STORE")
@@ -756,19 +761,24 @@ class SmartPOSMobileApp(App):
         box.add_widget(close_b)
         pop.open()
 
-    # ==========================================
-    # Screen 2: คลังสินค้า (Stock)
-    # ==========================================
     def _build_stock_screen(self):
         scr = Screen(name="stock")
         layout = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
 
-        self.st_sku_in = xp_input(hint="รหัสบาร์โค้ด / SKU", size_hint_y=None, height=dp(40))
-        self.st_name_in = xp_input(hint="ชื่อสินค้า เช่น น้ำดื่ม 600 มล.", size_hint_y=None, height=dp(40))
-        self.st_price_in = xp_input(hint="ราคาขาย (บาท) เช่น 15.00", size_hint_y=None, height=dp(40))
-        layout.add_widget(self.st_sku_in)
-        layout.add_widget(self.st_name_in)
-        layout.add_widget(self.st_price_in)
+        top_stock = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(132), spacing=dp(6))
+        self.stock_cam_holder = BoxLayout(size_hint_x=0.38)
+        apply_bg(self.stock_cam_holder, C_BLACK)
+        top_stock.add_widget(self.stock_cam_holder)
+
+        inputs_col = BoxLayout(orientation="vertical", spacing=dp(4))
+        self.st_sku_in = xp_input(hint="รหัสบาร์โค้ด (ส่องกล้องได้)", font_size=14, size_hint_y=None, height=dp(40))
+        self.st_name_in = xp_input(hint="ชื่อสินค้า เช่น น้ำดื่ม 600 มล.", font_size=14, size_hint_y=None, height=dp(40))
+        self.st_price_in = xp_input(hint="ราคาขาย (บาท) เช่น 15.00", font_size=14, size_hint_y=None, height=dp(40))
+        inputs_col.add_widget(self.st_sku_in)
+        inputs_col.add_widget(self.st_name_in)
+        inputs_col.add_widget(self.st_price_in)
+        top_stock.add_widget(inputs_col)
+        layout.add_widget(top_stock)
 
         btn_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
         save_b = xp_button("บันทึกสินค้า", bg=C_XP_GREEN, fg=C_WHITE)
@@ -779,7 +789,10 @@ class SmartPOSMobileApp(App):
         btn_row.add_widget(del_b)
         layout.add_widget(btn_row)
 
-        self.st_status_lbl = Label(text="รายการสินค้าในคลัง:", font_size=dp(13), bold=True, color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(24))
+        self.st_status_lbl = Label(
+            text="กด 'เปิดกล้อง' ด้านบนเพื่อสแกนบาร์โค้ดเข้าช่องรหัสอัตโนมัติ",
+            font_size=dp(12), bold=True, color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(24)
+        )
         layout.add_widget(self.st_status_lbl)
 
         self.stock_display = TextInput(readonly=True, font_size=dp(13), background_color=C_WHITE, foreground_color=C_BLACK)
@@ -800,7 +813,10 @@ class SmartPOSMobileApp(App):
             self.st_status_lbl.text = "กรุณากรอกรหัสและชื่อสินค้า"
             return
         self.db.add_or_update_product(sku, name, "", price)
-        self.st_status_lbl.text = f"บันทึก '{name}' เรียบร้อย"
+        self.st_status_lbl.text = f"บันทึก '{name}' ({sku}) เรียบร้อย"
+        self.st_sku_in.text = ""
+        self.st_name_in.text = ""
+        self.st_price_in.text = ""
         self.refresh_stock_list()
 
     def delete_stock_item(self, *_):
@@ -815,9 +831,6 @@ class SmartPOSMobileApp(App):
         lines = [f"{p[0]} | {p[1]} | {p[3]:,.2f} ฿" for p in prods]
         self.stock_display.text = "\n".join(lines) if lines else "ยังไม่มีสินค้าในคลัง"
 
-    # ==========================================
-    # Screen 3: จัดการสมาชิก (Members)
-    # ==========================================
     def _build_member_screen(self):
         scr = Screen(name="members")
         layout = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
@@ -863,9 +876,6 @@ class SmartPOSMobileApp(App):
         lines = [f"{m[0]} | {m[1]} | {m[2]} แต้ม (ลด {m[2]/POINTS_PER_DISCOUNT_BAHT:,.0f} ฿)" for m in mems]
         self.member_display.text = "\n".join(lines) if lines else "ยังไม่มีรายชื่อสมาชิก"
 
-    # ==========================================
-    # Screen 4: รายงานยอดขาย & ตั้งค่า (Report)
-    # ==========================================
     def _build_report_screen(self):
         scr = Screen(name="report")
         layout = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
