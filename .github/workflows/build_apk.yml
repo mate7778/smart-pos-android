@@ -52,6 +52,8 @@ jobs:
         run: |
           set +e
           yes | buildozer -v android debug
+          find .buildozer -name "AndroidManifest.xml" -exec sed -i 's/android:screenOrientation="portrait"/android:screenOrientation="fullSensor"/g' {} +
+          yes | buildozer -v android debug
           BUILD_STATUS=$?
           if [ $BUILD_STATUS -ne 0 ]; then
             echo "=== Buildozer gradlew failed, patching build.gradle and retrying with full stacktrace ==="
