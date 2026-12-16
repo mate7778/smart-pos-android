@@ -5,8 +5,8 @@ package.domain = org.smartpos.mobile
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,db,ttf
 version = 1.0.0
-requirements = python3,kivy==2.3.0,pillow,qrcode,libzbar,pyzbar,sqlite3
-orientation = portrait
+requirements = python3,kivy==2.3.0,pillow,qrcode,pyjnius,sqlite3
+orientation = all
 fullscreen = 0
 
 android.permissions = CAMERA,INTERNET,WRITE_EXTERNAL_STORAGE,READ_EXTERNAL_STORAGE
