@@ -20,15 +20,16 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Install system dependencies & link Android SDK tools
+      - name: Install system dependencies & Android SDK tools
         run: |
           sudo apt-get update
           sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool libltdl-dev pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
-          sudo mkdir -p /usr/local/lib/android/sdk/tools
-          sudo ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest/bin /usr/local/lib/android/sdk/tools/bin
-          sudo ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest/lib /usr/local/lib/android/sdk/tools/lib
-          yes | /usr/local/lib/android/sdk/tools/bin/sdkmanager --licenses || true
-          /usr/local/lib/android/sdk/tools/bin/sdkmanager "platform-tools" "platforms;android-33" "build-tools;34.0.0"
+          export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
+          yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --sdk_root=$ANDROID_SDK_ROOT --licenses || true
+          $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --sdk_root=$ANDROID_SDK_ROOT "platform-tools" "platforms;android-33" "build-tools;34.0.0"
+          sudo mkdir -p $ANDROID_SDK_ROOT/tools/bin
+          printf '#!/bin/sh\nexec /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/usr/local/lib/android/sdk "$@"\n' | sudo tee $ANDROID_SDK_ROOT/tools/bin/sdkmanager > /dev/null
+          sudo chmod +x $ANDROID_SDK_ROOT/tools/bin/sdkmanager
 
       - name: Install Buildozer & Cython
         run: |
@@ -39,7 +40,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .buildozer
-          key: ${{ runner.os }}-buildozer-v4-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v5-${{ hashFiles('buildozer.spec') }}
 
       - name: Build APK with Buildozer
         run: |
