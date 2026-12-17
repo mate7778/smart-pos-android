@@ -1,5 +1,6 @@
 import os
 import csv
+import shutil
 import sqlite3
 import time
 import traceback
@@ -199,6 +200,22 @@ def create_thai_qr_card_texture(payload: str, store_name: str, pp_id: str, amoun
     return tex
 
 
+def render_receipt_image(lines: list, out_path: str) -> str:
+    font = _load_pil_font(20)
+    line_h = 30
+    W = 540
+    H = max(320, 60 + len(lines) * line_h)
+    img = PILImage.new("RGB", (W, H), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([8, 8, W - 9, H - 9], outline=(180, 180, 180), width=2)
+    y = 26
+    for ln in lines:
+        draw.text((24, y), ln, fill=(15, 15, 15), font=font)
+        y += line_h
+    img.save(out_path, "PNG")
+    return out_path
+
+
 EAN_L = {
     "0001101": "0", "0011001": "1", "0010011": "2", "0111101": "3", "0100011": "4",
     "0110001": "5", "0101111": "6", "0111011": "7", "0110111": "8", "0001011": "9"
@@ -362,6 +379,15 @@ class MobilePOSDatabase:
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.create_tables()
 
+    def _ensure_column(self, table: str, col_def: str):
+        col_name = col_def.split()[0]
+        cur = self.conn.cursor()
+        cur.execute(f"PRAGMA table_info({table})")
+        existing = [r[1] for r in cur.fetchall()]
+        if col_name not in existing:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN {col_def}")
+            self.conn.commit()
+
     def create_tables(self):
         cur = self.conn.cursor()
         cur.execute("""
@@ -369,9 +395,14 @@ class MobilePOSDatabase:
                 sku TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 detail TEXT DEFAULT '',
-                price REAL NOT NULL
+                price REAL NOT NULL,
+                cost REAL DEFAULT 0,
+                stock INTEGER DEFAULT 0
             )
         """)
+        self._ensure_column("products", "cost REAL DEFAULT 0")
+        self._ensure_column("products", "stock INTEGER DEFAULT 0")
+
         cur.execute("""
             CREATE TABLE IF NOT EXISTS members (
                 phone TEXT PRIMARY KEY,
@@ -390,9 +421,16 @@ class MobilePOSDatabase:
                 grand_total REAL NOT NULL,
                 payment_method TEXT DEFAULT 'CASH',
                 cash_received REAL NOT NULL,
-                change_amount REAL NOT NULL
+                change_amount REAL NOT NULL,
+                status TEXT DEFAULT 'COMPLETED',
+                used_points INTEGER DEFAULT 0,
+                earned_points INTEGER DEFAULT 0
             )
         """)
+        self._ensure_column("sales_history", "status TEXT DEFAULT 'COMPLETED'")
+        self._ensure_column("sales_history", "used_points INTEGER DEFAULT 0")
+        self._ensure_column("sales_history", "earned_points INTEGER DEFAULT 0")
+
         cur.execute("""
             CREATE TABLE IF NOT EXISTS sale_items (
                 item_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -400,10 +438,13 @@ class MobilePOSDatabase:
                 sku TEXT NOT NULL,
                 name TEXT NOT NULL,
                 price REAL NOT NULL,
+                cost REAL DEFAULT 0,
                 qty INTEGER NOT NULL,
                 line_total REAL NOT NULL
             )
         """)
+        self._ensure_column("sale_items", "cost REAL DEFAULT 0")
+
         cur.execute("""
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -412,6 +453,7 @@ class MobilePOSDatabase:
         """)
         cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('promptpay_id', '0812345678')")
         cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('store_name', 'XP MOBILE POS STORE')")
+        cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('admin_pin', '1234')")
         self.conn.commit()
 
     def get_setting(self, key, default=""):
@@ -428,17 +470,27 @@ class MobilePOSDatabase:
         """, (str(key), str(value)))
         self.conn.commit()
 
-    def add_or_update_product(self, sku, name, detail, price):
+    def add_or_update_product(self, sku, name, detail, price, cost=0.0, stock=0):
         cur = self.conn.cursor()
         cur.execute("""
-            INSERT INTO products (sku, name, detail, price) VALUES (?, ?, ?, ?)
-            ON CONFLICT(sku) DO UPDATE SET name=excluded.name, detail=excluded.detail, price=excluded.price
-        """, (str(sku), str(name), str(detail), float(price)))
+            INSERT INTO products (sku, name, detail, price, cost, stock) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sku) DO UPDATE SET
+                name=excluded.name,
+                detail=excluded.detail,
+                price=excluded.price,
+                cost=excluded.cost,
+                stock=excluded.stock
+        """, (str(sku), str(name), str(detail), float(price), float(cost), int(stock)))
+        self.conn.commit()
+
+    def adjust_product_stock(self, sku, delta):
+        cur = self.conn.cursor()
+        cur.execute("UPDATE products SET stock = MAX(0, COALESCE(stock, 0) + ?) WHERE sku = ?", (int(delta), str(sku)))
         self.conn.commit()
 
     def get_product(self, sku):
         cur = self.conn.cursor()
-        cur.execute("SELECT sku, name, detail, price FROM products WHERE sku = ?", (str(sku),))
+        cur.execute("SELECT sku, name, detail, price, COALESCE(cost, 0), COALESCE(stock, 0) FROM products WHERE sku = ?", (str(sku),))
         return cur.fetchone()
 
     def delete_product(self, sku):
@@ -446,9 +498,16 @@ class MobilePOSDatabase:
         cur.execute("DELETE FROM products WHERE sku = ?", (str(sku),))
         self.conn.commit()
 
-    def get_all_products(self):
+    def get_all_products(self, keyword=""):
         cur = self.conn.cursor()
-        cur.execute("SELECT sku, name, detail, price FROM products ORDER BY sku ASC")
+        if keyword.strip():
+            kw = f"%{keyword.strip()}%"
+            cur.execute("""
+                SELECT sku, name, detail, price, COALESCE(cost, 0), COALESCE(stock, 0)
+                FROM products WHERE sku LIKE ? OR name LIKE ? ORDER BY name ASC
+            """, (kw, kw))
+        else:
+            cur.execute("SELECT sku, name, detail, price, COALESCE(cost, 0), COALESCE(stock, 0) FROM products ORDER BY name ASC")
         return cur.fetchall()
 
     def get_or_create_member(self, phone, default_name="ลูกค้าสมาชิก"):
@@ -482,63 +541,130 @@ class MobilePOSDatabase:
         cur.execute("SELECT phone, name, points FROM members ORDER BY points DESC, phone ASC")
         return cur.fetchall()
 
-    def save_sale(self, receipt_no, mem_phone, total_items, disc, grand_total, method, cash, change, items_dict=None):
+    def save_sale(self, receipt_no, mem_phone, total_items, disc, grand_total, method, cash, change, items_dict=None, used_pts=0, earned_pts=0):
         cur = self.conn.cursor()
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cur.execute("""
             INSERT INTO sales_history
             (receipt_no, created_at, member_phone, total_items, discount_amount,
-             grand_total, payment_method, cash_received, change_amount)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             grand_total, payment_method, cash_received, change_amount, status, used_points, earned_points)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?)
         """, (receipt_no, now_str, mem_phone, int(total_items), float(disc),
-              float(grand_total), method, float(cash), float(change)))
+              float(grand_total), method, float(cash), float(change), int(used_pts), int(earned_pts)))
         if items_dict:
             for sku, it in items_dict.items():
                 qty = int(it["qty"])
                 price = float(it["price"])
+                cost = float(it.get("cost", 0.0))
                 cur.execute("""
-                    INSERT INTO sale_items (receipt_no, sku, name, price, qty, line_total)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (receipt_no, str(sku), str(it["name"]), price, qty, price * qty))
+                    INSERT INTO sale_items (receipt_no, sku, name, price, cost, qty, line_total)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (receipt_no, str(sku), str(it["name"]), price, cost, qty, price * qty))
+                # ตัดสต็อกคงเหลืออัตโนมัติ
+                cur.execute("UPDATE products SET stock = MAX(0, COALESCE(stock, 0) - ?) WHERE sku = ?", (qty, str(sku)))
         self.conn.commit()
 
-    def get_all_sales(self):
+    def void_sale(self, receipt_no):
         cur = self.conn.cursor()
         cur.execute("""
-            SELECT receipt_no, created_at, member_phone, total_items, discount_amount, grand_total, payment_method
-            FROM sales_history ORDER BY sale_id DESC
-        """)
+            SELECT status, member_phone, COALESCE(used_points, 0), COALESCE(earned_points, 0)
+            FROM sales_history WHERE receipt_no = ?
+        """, (str(receipt_no),))
+        row = cur.fetchone()
+        if not row:
+            return False, "ไม่พบเลขที่ใบเสร็จนี้"
+        status, mem_phone, used_pts, earned_pts = row
+        if status == "VOIDED":
+            return False, "บิลนี้ถูกยกเลิกไปแล้ว"
+
+        # คืนสต็อกสินค้ากลับเข้าคลัง
+        cur.execute("SELECT sku, qty FROM sale_items WHERE receipt_no = ?", (str(receipt_no),))
+        for sku, qty in cur.fetchall():
+            cur.execute("UPDATE products SET stock = COALESCE(stock, 0) + ? WHERE sku = ?", (int(qty), str(sku)))
+
+        # คืนแต้มที่ใช้และหักแต้มที่ได้จากบิลนี้
+        if mem_phone:
+            delta_pts = int(used_pts) - int(earned_pts)
+            cur.execute("UPDATE members SET points = MAX(0, points + ?) WHERE phone = ?", (delta_pts, mem_phone))
+
+        cur.execute("UPDATE sales_history SET status = 'VOIDED' WHERE receipt_no = ?", (str(receipt_no),))
+        self.conn.commit()
+        return True, f"ยกเลิกบิล {receipt_no} และคืนสต็อก/แต้มเรียบร้อย"
+
+    def _period_where(self, period: str):
+        now = datetime.now()
+        if period == "today":
+            return "WHERE created_at LIKE ?", [now.strftime("%Y-%m-%d") + "%"]
+        elif period == "month":
+            return "WHERE created_at LIKE ?", [now.strftime("%Y-%m") + "%"]
+        return "", []
+
+    def get_sales_by_period(self, period="all"):
+        cur = self.conn.cursor()
+        where_sql, params = self._period_where(period)
+        cur.execute(f"""
+            SELECT receipt_no, created_at, member_phone, total_items, discount_amount,
+                   grand_total, payment_method, COALESCE(status, 'COMPLETED')
+            FROM sales_history {where_sql} ORDER BY sale_id DESC
+        """, params)
         return cur.fetchall()
+
+    def get_period_profit_stats(self, period="all"):
+        cur = self.conn.cursor()
+        where_sql, params = self._period_where(period)
+        base_filter = (where_sql + " AND COALESCE(s.status, 'COMPLETED') != 'VOIDED'") if where_sql else "WHERE COALESCE(s.status, 'COMPLETED') != 'VOIDED'"
+        cur.execute(f"""
+            SELECT COUNT(*), COALESCE(SUM(s.total_items), 0), COALESCE(SUM(s.grand_total), 0)
+            FROM sales_history s {base_filter}
+        """, params)
+        b_cnt, t_qty, t_rev = cur.fetchone()
+
+        cur.execute(f"""
+            SELECT COALESCE(SUM(i.cost * i.qty), 0)
+            FROM sale_items i
+            JOIN sales_history s ON i.receipt_no = s.receipt_no
+            {base_filter}
+        """, params)
+        t_cost = cur.fetchone()[0] or 0.0
+        profit = float(t_rev) - float(t_cost)
+        return int(b_cnt), int(t_qty), float(t_rev), float(t_cost), profit
 
     def get_sale_items(self, receipt_no):
         cur = self.conn.cursor()
         cur.execute("""
-            SELECT sku, name, price, qty, line_total
+            SELECT sku, name, price, COALESCE(cost, 0), qty, line_total
             FROM sale_items WHERE receipt_no = ? ORDER BY item_id ASC
         """, (str(receipt_no),))
         return cur.fetchall()
 
-    def get_product_sales_summary(self):
+    def get_product_sales_summary(self, period="all"):
         cur = self.conn.cursor()
-        cur.execute("""
-            SELECT sku, name, SUM(qty) AS total_qty, SUM(line_total) AS total_rev
-            FROM sale_items
-            GROUP BY sku, name
+        where_sql, params = self._period_where(period)
+        base_filter = (where_sql + " AND COALESCE(s.status, 'COMPLETED') != 'VOIDED'") if where_sql else "WHERE COALESCE(s.status, 'COMPLETED') != 'VOIDED'"
+        cur.execute(f"""
+            SELECT i.sku, i.name, SUM(i.qty) AS total_qty, SUM(i.line_total) AS total_rev,
+                   SUM((i.price - COALESCE(i.cost, 0)) * i.qty) AS total_profit
+            FROM sale_items i
+            JOIN sales_history s ON i.receipt_no = s.receipt_no
+            {base_filter}
+            GROUP BY i.sku, i.name
             ORDER BY total_qty DESC, total_rev DESC
-        """)
+        """, params)
         return cur.fetchall()
 
-    def get_detailed_sales_rows(self):
+    def get_detailed_sales_rows(self, period="all"):
         cur = self.conn.cursor()
-        cur.execute("""
-            SELECT s.receipt_no, s.created_at, s.member_phone, s.payment_method,
+        where_sql, params = self._period_where(period)
+        cur.execute(f"""
+            SELECT s.receipt_no, s.created_at, COALESCE(s.status, 'COMPLETED'), s.member_phone, s.payment_method,
                    COALESCE(i.sku, '-'), COALESCE(i.name, '(บิลเก่าไม่มีรายละเอียดสินค้า)'),
-                   COALESCE(i.price, 0), COALESCE(i.qty, s.total_items), COALESCE(i.line_total, s.grand_total),
-                   s.discount_amount, s.grand_total
+                   COALESCE(i.price, 0), COALESCE(i.cost, 0), COALESCE(i.qty, s.total_items),
+                   COALESCE(i.line_total, s.grand_total), s.discount_amount, s.grand_total
             FROM sales_history s
             LEFT JOIN sale_items i ON s.receipt_no = i.receipt_no
+            {where_sql}
             ORDER BY s.sale_id DESC, i.item_id ASC
-        """)
+        """, params)
         return cur.fetchall()
 
 
@@ -583,6 +709,7 @@ class SmartPOSMobileApp(App):
         self.db = MobilePOSDatabase(self.user_data_dir)
 
         self.cart = {}
+        self.held_bills = []  # รายการพักบิลชั่วคราว
         self.active_member = None
         self.redeemed_points = 0
         self.last_scan_code = ""
@@ -594,7 +721,8 @@ class SmartPOSMobileApp(App):
         self.scanner_popup = None
         self.cam_rotation_offset = 0
         self.af_event = None
-        self.report_view_mode = "bills"  # "bills" หรือ "products"
+        self.report_view_mode = "bills"
+        self.report_period = "today"
 
         if platform == "android":
             try:
@@ -610,13 +738,17 @@ class SmartPOSMobileApp(App):
         root = BoxLayout(orientation="vertical")
         apply_bg(root, C_BG_MAIN)
 
-        header = BoxLayout(size_hint_y=None, height=dp(44), padding=[dp(10), dp(4)], spacing=dp(6))
+        header = BoxLayout(size_hint_y=None, height=dp(44), padding=[dp(8), dp(4)], spacing=dp(4))
         apply_bg(header, C_XP_BLUE)
         header.add_widget(Label(
-            text="Smart POS 2001 (Mobile)",
+            text="Smart POS XP",
             font_size=dp(15), bold=True, color=C_WHITE, halign="left", valign="middle"
         ))
-        self.cam_toggle_btn = xp_button("สแกนกล้องใหญ่", bg=C_XP_ORANGE, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(112))
+        self.hold_hdr_btn = xp_button("พักบิล (0)", bg=C_XP_DARK_BLUE, fg=C_WHITE, font_size=11, size_hint_x=None, width=dp(82))
+        self.hold_hdr_btn.bind(on_release=self.open_hold_bills_popup)
+        header.add_widget(self.hold_hdr_btn)
+
+        self.cam_toggle_btn = xp_button("สแกนกล้อง", bg=C_XP_ORANGE, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(92))
         self.cam_toggle_btn.bind(on_release=lambda *_: self.open_big_scanner_popup("stock" if self.sm.current == "stock" else "pos"))
         header.add_widget(self.cam_toggle_btn)
         root.add_widget(header)
@@ -659,6 +791,46 @@ class SmartPOSMobileApp(App):
         self.refresh_sales_list()
         return root
 
+    def _get_public_download_dir(self):
+        if platform == "android":
+            dl = "/storage/emulated/0/Download"
+            if os.path.isdir(dl) and os.access(dl, os.W_OK):
+                return dl
+        return self.user_data_dir
+
+    def _verify_admin_pin(self, action_title: str, on_success):
+        saved_pin = self.db.get_setting("admin_pin", "1234")
+        box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
+        apply_bg(box, C_BG_MAIN)
+        lbl = Label(text=f"กรอกรหัส PIN เจ้าของร้านเพื่อ:\n{action_title}", font_size=dp(13), color=C_BLACK, size_hint_y=None, height=dp(44))
+        pin_in = xp_input(hint="รหัส PIN (ค่าเริ่มต้น 1234)", password=True, font_size=18, size_hint_y=None, height=dp(44))
+        box.add_widget(lbl)
+        box.add_widget(pin_in)
+
+        pop = Popup(title="ยืนยันสิทธิ์เจ้าของร้าน (Admin PIN)", content=box, size_hint=(0.82, 0.42), auto_dismiss=False)
+
+        def check_pin(*_):
+            if pin_in.text.strip() == saved_pin:
+                pop.dismiss()
+                on_success()
+            else:
+                lbl.text = "รหัส PIN ไม่ถูกต้อง! กรุณาลองใหม่"
+                lbl.color = C_DANGER
+                pin_in.text = ""
+
+        row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        ok_b = xp_button("ยืนยัน", bg=C_XP_GREEN, fg=C_WHITE)
+        ok_b.bind(on_release=check_pin)
+        cancel_b = xp_button("ยกเลิก", bg=C_DANGER, fg=C_WHITE)
+        cancel_b.bind(on_release=pop.dismiss)
+        row.add_widget(ok_b)
+        row.add_widget(cancel_b)
+        box.add_widget(row)
+        pop.open()
+
+    # --------------------------------------------------------------------------
+    # Camera & Barcode Scanner
+    # --------------------------------------------------------------------------
     def _bind_camera_orientation_fix(self):
         with self.camera_widget.canvas.before:
             PushMatrix()
@@ -864,9 +1036,6 @@ class SmartPOSMobileApp(App):
         except Exception as e:
             self.popup_scan_status.text = f"เปิดกล้องไม่สำเร็จ: {e}"
 
-    def launch_native_scanner(self, target="pos"):
-        self.open_big_scanner_popup(target)
-
     def _handle_scanned_result(self, code):
         self._play_beep_and_vibrate()
         if self.scanner_popup is not None:
@@ -896,56 +1065,13 @@ class SmartPOSMobileApp(App):
             if existing:
                 self.st_name_in.text = existing[1]
                 self.st_price_in.text = f"{existing[3]:.2f}"
+                self.st_cost_in.text = f"{existing[4]:.2f}"
+                self.st_stock_in.text = str(existing[5])
                 self.st_status_lbl.text = f"พบรหัสเดิม: {code} (แก้ไขได้เลย)"
             else:
                 self.st_status_lbl.text = f"สแกนรหัสใหม่สำเร็จ: {code}"
         else:
             self.process_barcode(code)
-
-    def on_window_resize(self, win, size):
-        w, h = size
-        is_landscape = w > h
-
-        if is_landscape:
-            self.pos_root.orientation = "horizontal"
-            self.pos_left_col.size_hint = (0.45, 1)
-            self.pos_right_col.size_hint = (0.55, 1)
-        else:
-            self.pos_root.orientation = "vertical"
-            self.pos_left_col.size_hint = (1, None)
-            self.pos_left_col.height = dp(215)
-            self.pos_right_col.size_hint = (1, 1)
-
-        if is_landscape:
-            self.stock_root.orientation = "horizontal"
-            self.stock_left_col.size_hint = (0.48, 1)
-            self.stock_right_col.size_hint = (0.52, 1)
-        else:
-            self.stock_root.orientation = "vertical"
-            self.stock_left_col.size_hint = (1, None)
-            self.stock_left_col.height = dp(185)
-            self.stock_right_col.size_hint = (1, 1)
-
-    def _attach_camera_to(self, holder):
-        if self.scanner_popup is not None:
-            return
-        if self.camera_widget.parent:
-            self.camera_widget.parent.remove_widget(self.camera_widget)
-        holder.add_widget(self.camera_widget)
-
-    def switch_screen(self, screen_name):
-        self.sm.current = screen_name
-        for name, btn in self.nav_buttons.items():
-            btn.background_color = C_XP_GREEN if name == screen_name else C_XP_BLUE
-        if screen_name == "pos":
-            self._attach_camera_to(self.pos_cam_holder)
-        elif screen_name == "stock":
-            self._attach_camera_to(self.stock_cam_holder)
-            self.refresh_stock_list()
-        elif screen_name == "members":
-            self.refresh_member_list()
-        elif screen_name == "report":
-            self.refresh_sales_list()
 
     def _scan_camera_frame(self, dt):
         if not self.cam_enabled:
@@ -989,26 +1115,77 @@ class SmartPOSMobileApp(App):
         except Exception:
             pass
 
+    # --------------------------------------------------------------------------
+    # Screen Layout & Navigation
+    # --------------------------------------------------------------------------
+    def on_window_resize(self, win, size):
+        w, h = size
+        is_landscape = w > h
+
+        if is_landscape:
+            self.pos_root.orientation = "horizontal"
+            self.pos_left_col.size_hint = (0.46, 1)
+            self.pos_right_col.size_hint = (0.54, 1)
+        else:
+            self.pos_root.orientation = "vertical"
+            self.pos_left_col.size_hint = (1, None)
+            self.pos_left_col.height = dp(208)
+            self.pos_right_col.size_hint = (1, 1)
+
+        if is_landscape:
+            self.stock_root.orientation = "horizontal"
+            self.stock_left_col.size_hint = (0.48, 1)
+            self.stock_right_col.size_hint = (0.52, 1)
+        else:
+            self.stock_root.orientation = "vertical"
+            self.stock_left_col.size_hint = (1, None)
+            self.stock_left_col.height = dp(215)
+            self.stock_right_col.size_hint = (1, 1)
+
+    def _attach_camera_to(self, holder):
+        if self.scanner_popup is not None:
+            return
+        if self.camera_widget.parent:
+            self.camera_widget.parent.remove_widget(self.camera_widget)
+        holder.add_widget(self.camera_widget)
+
+    def switch_screen(self, screen_name):
+        self.sm.current = screen_name
+        for name, btn in self.nav_buttons.items():
+            btn.background_color = C_XP_GREEN if name == screen_name else C_XP_BLUE
+        if screen_name == "pos":
+            self._attach_camera_to(self.pos_cam_holder)
+        elif screen_name == "stock":
+            self._attach_camera_to(self.stock_cam_holder)
+            self.refresh_stock_list()
+        elif screen_name == "members":
+            self.refresh_member_list()
+        elif screen_name == "report":
+            self.refresh_sales_list()
+
+    # --------------------------------------------------------------------------
+    # 1. POS Screen (คิดเงิน + เลือกสินค้าด่วน + พักบิล)
+    # --------------------------------------------------------------------------
     def _build_pos_screen(self):
         scr = Screen(name="pos")
         self.pos_root = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(6))
 
         self.pos_left_col = BoxLayout(orientation="vertical", spacing=dp(4))
 
-        self.pos_hero_box = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(2), size_hint_y=None, height=dp(96))
+        self.pos_hero_box = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(2), size_hint_y=None, height=dp(88))
         apply_bg(self.pos_hero_box, C_WHITE)
         self.hero_title_lbl = Label(
-            text="พร้อมสแกนสินค้า...", font_size=dp(16), bold=True, color=C_XP_DARK_BLUE,
+            text="พร้อมสแกนสินค้า...", font_size=dp(15), bold=True, color=C_XP_DARK_BLUE,
             halign="left", valign="middle"
         )
         self.hero_title_lbl.bind(size=self.hero_title_lbl.setter("text_size"))
         self.hero_sub_lbl = Label(
-            text="กดปุ่มสีส้ม 'สแกน' เพื่อเปิดกล้องส่องบาร์โค้ด", font_size=dp(11), color=(0.3, 0.3, 0.3, 1),
+            text="สแกนบาร์โค้ด หรือกด 'เลือกสินค้า' เพื่อค้นหาจากชื่อ", font_size=dp(11), color=(0.3, 0.3, 0.3, 1),
             halign="left", valign="middle"
         )
         self.hero_sub_lbl.bind(size=self.hero_sub_lbl.setter("text_size"))
         self.hero_price_lbl = Label(
-            text="0.00 บาท", font_size=dp(18), bold=True, color=C_XP_GREEN,
+            text="0.00 บาท", font_size=dp(17), bold=True, color=C_XP_GREEN,
             halign="right", valign="middle"
         )
         self.hero_price_lbl.bind(size=self.hero_price_lbl.setter("text_size"))
@@ -1020,22 +1197,25 @@ class SmartPOSMobileApp(App):
         self.pos_cam_holder = BoxLayout(size_hint_y=None, height=0)
 
         scan_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(4))
-        self.pos_sku_in = xp_input(hint="รหัสบาร์โค้ด เช่น 8850123456789", font_size=14)
+        self.pos_sku_in = xp_input(hint="รหัสบาร์โค้ด", font_size=14)
         self.pos_sku_in.bind(on_text_validate=self.on_manual_scan)
-        cam_scan_btn = xp_button("สแกน", bg=C_XP_ORANGE, fg=C_WHITE, font_size=13, size_hint_x=None, width=dp(68))
+        cam_scan_btn = xp_button("สแกน", bg=C_XP_ORANGE, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(56))
         cam_scan_btn.bind(on_release=lambda *_: self.open_big_scanner_popup("pos"))
-        add_btn = xp_button("เพิ่ม", bg=C_XP_BLUE, fg=C_WHITE, font_size=13, size_hint_x=None, width=dp(60))
+        pick_btn = xp_button("เลือกสินค้า", bg=C_XP_DARK_BLUE, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(82))
+        pick_btn.bind(on_release=self.open_quick_product_picker)
+        add_btn = xp_button("เพิ่ม", bg=C_XP_BLUE, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(50))
         add_btn.bind(on_release=self.on_manual_scan)
         scan_row.add_widget(self.pos_sku_in)
         scan_row.add_widget(cam_scan_btn)
+        scan_row.add_widget(pick_btn)
         scan_row.add_widget(add_btn)
         self.pos_left_col.add_widget(scan_row)
 
         mem_row = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(4))
         self.pos_mem_in = xp_input(hint="เบอร์สมาชิก 10 หลัก", font_size=13)
-        mem_btn = xp_button("สมาชิก", bg=C_XP_BLUE, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(64))
+        mem_btn = xp_button("สมาชิก", bg=C_XP_BLUE, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(62))
         mem_btn.bind(on_release=self.lookup_member)
-        redeem_btn = xp_button("ใช้แต้มลด", bg=C_XP_GREEN, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(76))
+        redeem_btn = xp_button("ใช้แต้มลด", bg=C_XP_GREEN, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(74))
         redeem_btn.bind(on_release=self.redeem_all_points)
         mem_row.add_widget(self.pos_mem_in)
         mem_row.add_widget(mem_btn)
@@ -1071,20 +1251,128 @@ class SmartPOSMobileApp(App):
         self.pos_right_col.add_widget(total_bar)
 
         act_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        cash_btn = xp_button("เงินสด (Cash)", bg=C_XP_GREEN, fg=C_WHITE, font_size=13)
+        cash_btn = xp_button("เงินสด", bg=C_XP_GREEN, fg=C_WHITE, font_size=13)
         cash_btn.bind(on_release=lambda *_: self.open_checkout_popup("CASH"))
         qr_btn = xp_button("QR พร้อมเพย์", bg=C_XP_ORANGE, fg=C_WHITE, font_size=13)
         qr_btn.bind(on_release=lambda *_: self.open_checkout_popup("QR"))
-        clr_btn = xp_button("ล้างบิล", bg=C_DANGER, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(68))
+        hold_btn = xp_button("พักบิล", bg=C_XP_BLUE, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(60))
+        hold_btn.bind(on_release=self.hold_current_bill)
+        clr_btn = xp_button("ล้าง", bg=C_DANGER, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(52))
         clr_btn.bind(on_release=lambda *_: self.clear_cart())
         act_row.add_widget(cash_btn)
         act_row.add_widget(qr_btn)
+        act_row.add_widget(hold_btn)
         act_row.add_widget(clr_btn)
         self.pos_right_col.add_widget(act_row)
 
         self.pos_root.add_widget(self.pos_right_col)
         scr.add_widget(self.pos_root)
         return scr
+
+    def open_quick_product_picker(self, *_):
+        box = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
+        apply_bg(box, C_BG_MAIN)
+
+        search_in = xp_input(hint="พิมพ์ชื่อสินค้า หรือรหัสบาร์โค้ดเพื่อค้นหา...", font_size=14, size_hint_y=None, height=dp(42))
+        box.add_widget(search_in)
+
+        scroll = ScrollView()
+        apply_bg(scroll, C_WHITE)
+        grid = GridLayout(cols=1, size_hint_y=None, spacing=dp(4), padding=dp(4))
+        grid.bind(minimum_height=grid.setter("height"))
+        scroll.add_widget(grid)
+        box.add_widget(scroll)
+
+        pop = Popup(title="เลือกสินค้าลงตะกร้า (Quick Picker)", content=box, size_hint=(0.92, 0.85))
+
+        def populate_list(kw=""):
+            grid.clear_widgets()
+            prods = self.db.get_all_products(kw)
+            if not prods:
+                grid.add_widget(Label(text="ไม่พบรายการสินค้าในคลัง", color=C_BLACK, size_hint_y=None, height=dp(40)))
+                return
+            for sku, name, detail, price, cost, stock in prods:
+                st_txt = f"คงเหลือ {stock}" if stock > 0 else "หมดสต็อก!"
+                btn = xp_button(
+                    f"{name} ({price:,.2f} ฿) | [{st_txt}]",
+                    bg=C_BG_CARD if stock > 0 else (0.98, 0.85, 0.85, 1),
+                    fg=C_BLACK, font_size=13, size_hint_y=None, height=dp(44)
+                )
+                btn.bind(on_release=lambda inst, s=sku: (self.process_barcode(s), pop.dismiss()))
+                grid.add_widget(btn)
+
+        search_in.bind(text=lambda inst, val: populate_list(val))
+        populate_list()
+
+        close_b = xp_button("ปิดหน้าต่าง", bg=C_DANGER, fg=C_WHITE, size_hint_y=None, height=dp(42))
+        close_b.bind(on_release=pop.dismiss)
+        box.add_widget(close_b)
+        pop.open()
+
+    def hold_current_bill(self, *_):
+        if not self.cart:
+            self.hero_sub_lbl.text = "ไม่มีสินค้าในตะกร้าสำหรับพักบิล"
+            return
+        snap = {
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "cart": {k: dict(v) for k, v in self.cart.items()},
+            "member": self.active_member,
+            "redeemed": self.redeemed_points,
+            "total": self.get_totals()[3],
+        }
+        self.held_bills.append(snap)
+        self.hold_hdr_btn.text = f"พักบิล ({len(self.held_bills)})"
+        self.clear_cart()
+        self.hero_title_lbl.text = "พักบิลเรียบร้อย!"
+        self.hero_sub_lbl.text = f"กดปุ่ม 'พักบิล ({len(self.held_bills)})' ด้านบนเพื่อเรียกคืน"
+
+    def open_hold_bills_popup(self, *_):
+        box = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
+        apply_bg(box, C_BG_MAIN)
+
+        scroll = ScrollView()
+        apply_bg(scroll, C_WHITE)
+        grid = GridLayout(cols=1, size_hint_y=None, spacing=dp(4), padding=dp(4))
+        grid.bind(minimum_height=grid.setter("height"))
+        scroll.add_widget(grid)
+        box.add_widget(scroll)
+
+        pop = Popup(title=f"รายการบิลที่พักไว้ ({len(self.held_bills)} บิล)", content=box, size_hint=(0.90, 0.75))
+
+        if not self.held_bills:
+            grid.add_widget(Label(text="ไม่มีบิลที่พักไว้", color=C_BLACK, size_hint_y=None, height=dp(40)))
+        else:
+            for idx, hb in enumerate(self.held_bills):
+                cnt = sum(i["qty"] for i in hb["cart"].values())
+                row = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
+                restore_b = xp_button(
+                    f"บิล #{idx+1} ({hb['time']}) - {cnt} ชิ้น | {hb['total']:,.2f} ฿",
+                    bg=C_XP_GREEN, fg=C_WHITE, font_size=12
+                )
+
+                def do_restore(inst, i=idx):
+                    if self.cart:
+                        self.hold_current_bill()
+                    picked = self.held_bills.pop(i)
+                    self.cart = picked["cart"]
+                    self.active_member = picked["member"]
+                    self.redeemed_points = picked["redeemed"]
+                    self.hold_hdr_btn.text = f"พักบิล ({len(self.held_bills)})"
+                    if self.active_member:
+                        self.pos_mem_in.text = self.active_member[0]
+                        self.pos_mem_status.text = f"สมาชิก: {self.active_member[1]} ({self.active_member[0]}) | แต้ม: {self.active_member[2]}"
+                    self.hero_title_lbl.text = f"เรียกคืนบิล #{i+1} แล้ว"
+                    self.refresh_cart_ui()
+                    pop.dismiss()
+
+                restore_b.bind(on_release=do_restore)
+                row.add_widget(restore_b)
+                grid.add_widget(row)
+
+        close_b = xp_button("ปิด", bg=C_DANGER, fg=C_WHITE, size_hint_y=None, height=dp(42))
+        close_b.bind(on_release=pop.dismiss)
+        box.add_widget(close_b)
+        pop.open()
 
     def on_manual_scan(self, *_):
         code = self.pos_sku_in.text.strip()
@@ -1099,14 +1387,21 @@ class SmartPOSMobileApp(App):
             self.hero_sub_lbl.text = "ไปแท็บ '2. คลังสินค้า' เพื่อเพิ่มสินค้านี้"
             self.hero_price_lbl.text = "0.00 บาท"
             return
-        sku, name, detail, price = prod
+        sku, name, detail, price, cost, stock = prod
         if sku in self.cart:
             self.cart[sku]["qty"] += 1
         else:
-            self.cart[sku] = {"name": name, "detail": detail, "price": float(price), "qty": 1}
+            self.cart[sku] = {
+                "name": name,
+                "detail": detail,
+                "price": float(price),
+                "cost": float(cost),
+                "qty": 1,
+            }
         qty = self.cart[sku]["qty"]
+        warn_stock = f" | เหลือ {stock - qty}" if stock > 0 else " | สต็อกในคลัง 0!"
         self.hero_title_lbl.text = f"{name} (x{qty})"
-        self.hero_sub_lbl.text = f"SKU: {sku} | @{price:,.2f} บาท"
+        self.hero_sub_lbl.text = f"SKU: {sku} | @{price:,.2f} ฿{warn_stock}"
         self.hero_price_lbl.text = f"{price * qty:,.2f} บาท"
         self.refresh_cart_ui()
 
@@ -1182,7 +1477,7 @@ class SmartPOSMobileApp(App):
         self.pos_mem_in.text = ""
         self.pos_mem_status.text = "สมาชิก: ไม่ระบุ (25 ฿ = 1 แต้ม | 10 แต้ม = ลด 1 ฿)"
         self.hero_title_lbl.text = "พร้อมสแกนสินค้า..."
-        self.hero_sub_lbl.text = "กดปุ่ม 'สแกน' หรือกรอกรหัสสินค้า"
+        self.hero_sub_lbl.text = "สแกนบาร์โค้ด หรือกด 'เลือกสินค้า' เพื่อค้นหาจากชื่อ"
         self.hero_price_lbl.text = "0.00 บาท"
         self.refresh_cart_ui()
 
@@ -1210,11 +1505,20 @@ class SmartPOSMobileApp(App):
                     color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(36)
                 ))
                 content.add_widget(Label(
-                    text="รับเงินสดมา (เว้นว่าง = จ่ายพอดี):", font_size=dp(14), color=C_BLACK,
-                    size_hint_y=None, height=dp(26)
+                    text="รับเงินสดมา (เลือกปุ่มด่วนหรือกรอกตัวเลข):", font_size=dp(13), color=C_BLACK,
+                    size_hint_y=None, height=dp(24)
                 ))
                 cash_in = xp_input(hint=f"{grand:.2f}", font_size=18, size_hint_y=None, height=dp(44))
                 content.add_widget(cash_in)
+
+                # ปุ่มลัดธนบัตร 100 / 500 / 1000 / จ่ายพอดี
+                quick_row = GridLayout(cols=4, size_hint_y=None, height=dp(38), spacing=dp(4))
+                for label_txt, val_amt in [("พอดี", grand), ("100 ฿", 100), ("500 ฿", 500), ("1,000 ฿", 1000)]:
+                    qb = xp_button(label_txt, bg=C_XP_BLUE, fg=C_WHITE, font_size=12)
+                    qb.bind(on_release=lambda inst, v=val_amt: setattr(cash_in, "text", f"{v:.2f}"))
+                    quick_row.add_widget(qb)
+                content.add_widget(quick_row)
+
                 change_lbl = Label(
                     text="เงินทอน: 0.00 บาท", font_size=dp(18), bold=True,
                     color=C_XP_GREEN, size_hint_y=None, height=dp(36)
@@ -1239,7 +1543,7 @@ class SmartPOSMobileApp(App):
             pop = Popup(
                 title="THAI QR PAYMENT (PromptPay)" if mode == "QR" else "ชำระเงินสด (Cash Checkout)",
                 content=content,
-                size_hint=(0.90, 0.88 if mode == "QR" else 0.72),
+                size_hint=(0.90, 0.88 if mode == "QR" else 0.78),
                 auto_dismiss=False
             )
 
@@ -1270,9 +1574,13 @@ class SmartPOSMobileApp(App):
                     new_pts = self.db.update_member_points_delta(mem_phone, earned_pts - used_pts)
 
                 items_snap = {k: dict(v) for k, v in self.cart.items()}
-                self.db.save_sale(rc_no, mem_phone, qty, disc, grand, pay_label, cash_val, change_val, items_snap)
+                self.db.save_sale(
+                    rc_no, mem_phone, qty, disc, grand, pay_label, cash_val, change_val,
+                    items_snap, used_pts, earned_pts
+                )
                 pop.dismiss()
                 self.clear_cart()
+                self.refresh_stock_list()
                 self.show_receipt_popup(rc_no, items_snap, subtotal, disc, grand, pay_label, cash_val, change_val, mem_phone, mem_name, used_pts, earned_pts, new_pts)
 
             btn_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
@@ -1289,37 +1597,83 @@ class SmartPOSMobileApp(App):
             self.hero_sub_lbl.text = str(e)
             traceback.print_exc()
 
+    def _share_image_android(self, img_path: str):
+        if platform != "android":
+            return False
+        try:
+            from jnius import autoclass
+            Intent = autoclass("android.content.Intent")
+            Uri = autoclass("android.net.Uri")
+            File = autoclass("java.io.File")
+            StrictMode = autoclass("android.os.StrictMode")
+            VmPolicyBuilder = autoclass("android.os.StrictMode$VmPolicy$Builder")
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+
+            StrictMode.setVmPolicy(VmPolicyBuilder().build())
+            intent = Intent(Intent.ACTION_SEND)
+            intent.setType("image/png")
+            intent.putExtra(Intent.EXTRA_STREAM, Uri.fromFile(File(img_path)))
+            chooser = Intent.createChooser(intent, "แชร์ใบเสร็จรับเงิน")
+            PythonActivity.mActivity.startActivity(chooser)
+            return True
+        except Exception as e:
+            print("Share image error:", e)
+            return False
+
     def show_receipt_popup(self, rc_no, items_snap, subtotal, disc, grand, method, cash, change, mem_phone, mem_name, used_pts, earned_pts, new_pts):
         store = self.db.get_setting("store_name", "XP MOBILE POS STORE")
         lines = [
             f"=== {store} ===",
             f"ใบเสร็จ: {rc_no}",
             f"วันที่: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
-            "-" * 32,
+            "-" * 34,
         ]
         for sku, it in items_snap.items():
-            lines.append(f"{it['qty']}x {it['name']} = {it['price']*it['qty']:,.2f}")
+            lines.append(f"{it['qty']}x {it['name']} = {it['price']*it['qty']:,.2f} ฿")
         pre_vat = grand / (1 + VAT_RATE)
         lines.extend([
-            "-" * 32,
+            "-" * 34,
             f"รวม: {subtotal:,.2f} | ส่วนลด: -{disc:,.2f}",
             f"ก่อน VAT: {pre_vat:,.2f} | VAT 7%: {grand - pre_vat:,.2f}",
             f"ยอดสุทธิ: {grand:,.2f} บาท ({method})",
             f"รับเงิน: {cash:,.2f} | ทอน: {change:,.2f} บาท",
         ])
         if mem_phone:
-            lines.append(f"สมาชิก: {mem_name} (ใช้ -{used_pts} / ได้ +{earned_pts} / คงเหลือ {new_pts} แต้ม)")
+            lines.append(f"สมาชิก: {mem_name} (-{used_pts} / +{earned_pts} / คงเหลือ {new_pts} แต้ม)")
 
-        box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(6))
+        box = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
         apply_bg(box, C_BG_MAIN)
+        status_lbl = Label(text="บันทึกยอดขายและตัดสต็อกเรียบร้อย", font_size=dp(12), color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(22))
         txt = TextInput(text="\n".join(lines), readonly=True, font_size=dp(13), background_color=C_WHITE, foreground_color=C_BLACK)
+        box.add_widget(status_lbl)
         box.add_widget(txt)
-        close_b = xp_button("ตกลง (OK)", bg=C_XP_BLUE, fg=C_WHITE, size_hint_y=None, height=dp(42))
-        pop = Popup(title="ใบเสร็จรับเงิน", content=box, size_hint=(0.88, 0.80))
+
+        def save_and_share(share=False):
+            dl_dir = self._get_public_download_dir()
+            out_png = os.path.join(dl_dir, f"{rc_no}.png")
+            render_receipt_image(lines, out_png)
+            status_lbl.text = f"บันทึกรูปสลิปแล้ว: {out_png}"
+            if share:
+                self._share_image_android(out_png)
+
+        act_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        save_img_b = xp_button("บันทึกรูปสลิป", bg=C_XP_GREEN, fg=C_WHITE, font_size=12)
+        save_img_b.bind(on_release=lambda *_: save_and_share(False))
+        share_b = xp_button("แชร์สลิป", bg=C_XP_ORANGE, fg=C_WHITE, font_size=12)
+        share_b.bind(on_release=lambda *_: save_and_share(True))
+        close_b = xp_button("ปิด", bg=C_XP_BLUE, fg=C_WHITE, font_size=12, size_hint_x=0.5)
+
+        pop = Popup(title="ใบเสร็จรับเงิน", content=box, size_hint=(0.90, 0.84))
         close_b.bind(on_release=pop.dismiss)
-        box.add_widget(close_b)
+        act_row.add_widget(save_img_b)
+        act_row.add_widget(share_b)
+        act_row.add_widget(close_b)
+        box.add_widget(act_row)
         pop.open()
 
+    # --------------------------------------------------------------------------
+    # 2. Stock Screen (คลังสินค้า + ราคาทุน + จำนวนสต็อกคงเหลือ)
+    # --------------------------------------------------------------------------
     def _build_stock_screen(self):
         scr = Screen(name="stock")
         self.stock_root = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(6))
@@ -1327,23 +1681,31 @@ class SmartPOSMobileApp(App):
         self.stock_left_col = BoxLayout(orientation="vertical", spacing=dp(4))
         self.stock_cam_holder = BoxLayout(size_hint_y=None, height=0)
 
-        sku_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(4))
+        sku_row = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(4))
         self.st_sku_in = xp_input(hint="รหัสบาร์โค้ด", font_size=14)
         st_scan_b = xp_button("สแกน", bg=C_XP_ORANGE, fg=C_WHITE, font_size=13, size_hint_x=None, width=dp(68))
         st_scan_b.bind(on_release=lambda *_: self.open_big_scanner_popup("stock"))
         sku_row.add_widget(self.st_sku_in)
         sku_row.add_widget(st_scan_b)
 
-        self.st_name_in = xp_input(hint="ชื่อสินค้า เช่น น้ำดื่ม 600 มล.", font_size=14, size_hint_y=None, height=dp(40))
-        self.st_price_in = xp_input(hint="ราคาขาย (บาท) เช่น 15.00", font_size=14, size_hint_y=None, height=dp(40))
+        self.st_name_in = xp_input(hint="ชื่อสินค้า เช่น น้ำดื่ม 600 มล.", font_size=14, size_hint_y=None, height=dp(38))
+
+        num_row = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(4))
+        self.st_price_in = xp_input(hint="ราคาขาย (฿)", font_size=13)
+        self.st_cost_in = xp_input(hint="ราคาทุน (฿)", font_size=13)
+        self.st_stock_in = xp_input(hint="จำนวนสต็อก", font_size=13)
+        num_row.add_widget(self.st_price_in)
+        num_row.add_widget(self.st_cost_in)
+        num_row.add_widget(self.st_stock_in)
+
         self.stock_left_col.add_widget(sku_row)
         self.stock_left_col.add_widget(self.st_name_in)
-        self.stock_left_col.add_widget(self.st_price_in)
+        self.stock_left_col.add_widget(num_row)
 
-        btn_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
-        save_b = xp_button("บันทึกสินค้า", bg=C_XP_GREEN, fg=C_WHITE)
+        btn_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
+        save_b = xp_button("บันทึกสินค้า", bg=C_XP_GREEN, fg=C_WHITE, font_size=13)
         save_b.bind(on_release=self.save_stock_item)
-        del_b = xp_button("ลบตามรหัส", bg=C_DANGER, fg=C_WHITE, size_hint_x=0.45)
+        del_b = xp_button("ลบตามรหัส", bg=C_DANGER, fg=C_WHITE, font_size=13, size_hint_x=0.42)
         del_b.bind(on_release=self.delete_stock_item)
         btn_row.add_widget(save_b)
         btn_row.add_widget(del_b)
@@ -1352,12 +1714,12 @@ class SmartPOSMobileApp(App):
 
         self.stock_right_col = BoxLayout(orientation="vertical", spacing=dp(4))
         self.st_status_lbl = Label(
-            text="กดปุ่ม 'สแกน' เพื่อเปิดกล้องส่องบาร์โค้ดเข้าช่องรหัสอัตโนมัติ",
+            text="คลังสินค้า (ราคาขาย / ราคาทุน / สต็อกคงเหลือ):",
             font_size=dp(12), bold=True, color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(24)
         )
         self.stock_right_col.add_widget(self.st_status_lbl)
 
-        self.stock_display = TextInput(readonly=True, font_size=dp(13), background_color=C_WHITE, foreground_color=C_BLACK)
+        self.stock_display = TextInput(readonly=True, font_size=dp(12), background_color=C_WHITE, foreground_color=C_BLACK)
         self.stock_right_col.add_widget(self.stock_display)
         self.stock_root.add_widget(self.stock_right_col)
 
@@ -1369,31 +1731,45 @@ class SmartPOSMobileApp(App):
         name = self.st_name_in.text.strip()
         try:
             price = float(self.st_price_in.text.strip())
+            cost = float(self.st_cost_in.text.strip() or "0")
+            stock = int(self.st_stock_in.text.strip() or "0")
         except ValueError:
-            self.st_status_lbl.text = "กรุณากรอกราคาเป็นตัวเลข"
+            self.st_status_lbl.text = "กรุณากรอกราคาขาย/ทุน และจำนวนสต็อกเป็นตัวเลข"
             return
         if not sku or not name:
             self.st_status_lbl.text = "กรุณากรอกรหัสและชื่อสินค้า"
             return
-        self.db.add_or_update_product(sku, name, "", price)
-        self.st_status_lbl.text = f"บันทึก '{name}' ({sku}) เรียบร้อย"
+        self.db.add_or_update_product(sku, name, "", price, cost, stock)
+        self.st_status_lbl.text = f"บันทึก '{name}' (ขาย {price:,.2f} / ทุน {cost:,.2f} / คงเหลือ {stock}) แล้ว"
         self.st_sku_in.text = ""
         self.st_name_in.text = ""
         self.st_price_in.text = ""
+        self.st_cost_in.text = ""
+        self.st_stock_in.text = ""
         self.refresh_stock_list()
 
     def delete_stock_item(self, *_):
         sku = self.st_sku_in.text.strip()
-        if sku:
-            self.db.delete_product(sku)
-            self.st_status_lbl.text = f"ลบ '{sku}' เรียบร้อย"
-            self.refresh_stock_list()
+        if not sku:
+            return
+        self._verify_admin_pin(f"ลบสินค้า {sku}", lambda: self._do_delete_stock(sku))
+
+    def _do_delete_stock(self, sku):
+        self.db.delete_product(sku)
+        self.st_status_lbl.text = f"ลบ '{sku}' เรียบร้อย"
+        self.refresh_stock_list()
 
     def refresh_stock_list(self):
         prods = self.db.get_all_products()
-        lines = [f"{p[0]} | {p[1]} | {p[3]:,.2f} ฿" for p in prods]
+        lines = []
+        for sku, name, detail, price, cost, stock in prods:
+            low_flag = " [ใกล้หมด!]" if stock < 5 else ""
+            lines.append(f"{sku} | {name} | ขาย {price:,.2f} ฿ (ทุน {cost:,.2f}) | คงเหลือ: {stock}{low_flag}")
         self.stock_display.text = "\n".join(lines) if lines else "ยังไม่มีสินค้าในคลัง"
 
+    # --------------------------------------------------------------------------
+    # 3. Member Screen
+    # --------------------------------------------------------------------------
     def _build_member_screen(self):
         scr = Screen(name="members")
         layout = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
@@ -1439,33 +1815,73 @@ class SmartPOSMobileApp(App):
         lines = [f"{m[0]} | {m[1]} | {m[2]} แต้ม (ลด {m[2]/POINTS_PER_DISCOUNT_BAHT:,.0f} ฿)" for m in mems]
         self.member_display.text = "\n".join(lines) if lines else "ยังไม่มีรายชื่อสมาชิก"
 
+    # --------------------------------------------------------------------------
+    # 4. Report, Profit, Void Bill, Backup/Restore & Admin PIN
+    # --------------------------------------------------------------------------
     def _build_report_screen(self):
         scr = Screen(name="report")
-        layout = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
+        layout = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(4))
 
-        self.rep_store_in = xp_input(hint="ชื่อร้านค้าบนใบเสร็จและป้าย QR", size_hint_y=None, height=dp(38))
+        # แถวตั้งค่าร้าน + พร้อมเพย์ + Admin PIN
+        set_row1 = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(4))
+        self.rep_store_in = xp_input(hint="ชื่อร้านค้า", font_size=13)
         self.rep_store_in.text = self.db.get_setting("store_name", "XP MOBILE POS STORE")
-        self.rep_pp_in = xp_input(hint="เบอร์พร้อมเพย์ / เลขผู้เสียภาษีรับเงิน QR", size_hint_y=None, height=dp(38))
+        self.rep_pin_in = xp_input(hint="PIN", password=True, font_size=13, size_hint_x=None, width=dp(68))
+        self.rep_pin_in.text = self.db.get_setting("admin_pin", "1234")
+        set_row1.add_widget(self.rep_store_in)
+        set_row1.add_widget(self.rep_pin_in)
+        layout.add_widget(set_row1)
+
+        set_row2 = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(4))
+        self.rep_pp_in = xp_input(hint="เบอร์พร้อมเพย์ / เลขผู้เสียภาษี", font_size=13)
         self.rep_pp_in.text = self.db.get_setting("promptpay_id", "0812345678")
-        layout.add_widget(self.rep_store_in)
-        layout.add_widget(self.rep_pp_in)
-
-        btn_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(4))
-        save_set_b = xp_button("บันทึกตั้งค่า", bg=C_XP_BLUE, fg=C_WHITE, font_size=12)
+        save_set_b = xp_button("บันทึกตั้งค่า", bg=C_XP_BLUE, fg=C_WHITE, font_size=12, size_hint_x=None, width=dp(96))
         save_set_b.bind(on_release=self.save_settings)
-        self.rep_mode_bills_b = xp_button("รายบิล+สินค้า", bg=C_XP_ORANGE, fg=C_WHITE, font_size=12)
-        self.rep_mode_bills_b.bind(on_release=lambda *_: self._set_report_mode("bills"))
-        self.rep_mode_prod_b = xp_button("สรุปตามสินค้า", bg=C_XP_DARK_BLUE, fg=C_WHITE, font_size=12)
-        self.rep_mode_prod_b.bind(on_release=lambda *_: self._set_report_mode("products"))
-        csv_b = xp_button("ส่งออก CSV", bg=C_XP_GREEN, fg=C_WHITE, font_size=12)
-        csv_b.bind(on_release=self.export_csv)
-        btn_row.add_widget(save_set_b)
-        btn_row.add_widget(self.rep_mode_bills_b)
-        btn_row.add_widget(self.rep_mode_prod_b)
-        btn_row.add_widget(csv_b)
-        layout.add_widget(btn_row)
+        set_row2.add_widget(self.rep_pp_in)
+        set_row2.add_widget(save_set_b)
+        layout.add_widget(set_row2)
 
-        self.rep_summary_lbl = Label(text="ประวัติยอดขาย:", font_size=dp(13), bold=True, color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(24))
+        # แถวตัวกรองช่วงเวลา: วันนี้ / เดือนนี้ / ทั้งหมด + โหมดแสดงผล
+        filter_row = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(3))
+        self.per_today_b = xp_button("วันนี้", bg=C_XP_ORANGE, fg=C_WHITE, font_size=11)
+        self.per_today_b.bind(on_release=lambda *_: self._set_report_period("today"))
+        self.per_month_b = xp_button("เดือนนี้", bg=C_XP_DARK_BLUE, fg=C_WHITE, font_size=11)
+        self.per_month_b.bind(on_release=lambda *_: self._set_report_period("month"))
+        self.per_all_b = xp_button("ทั้งหมด", bg=C_XP_DARK_BLUE, fg=C_WHITE, font_size=11)
+        self.per_all_b.bind(on_release=lambda *_: self._set_report_period("all"))
+
+        self.rep_mode_bills_b = xp_button("รายบิล", bg=C_XP_GREEN, fg=C_WHITE, font_size=11)
+        self.rep_mode_bills_b.bind(on_release=lambda *_: self._set_report_mode("bills"))
+        self.rep_mode_prod_b = xp_button("รายสินค้า", bg=C_XP_BLUE, fg=C_WHITE, font_size=11)
+        self.rep_mode_prod_b.bind(on_release=lambda *_: self._set_report_mode("products"))
+
+        filter_row.add_widget(self.per_today_b)
+        filter_row.add_widget(self.per_month_b)
+        filter_row.add_widget(self.per_all_b)
+        filter_row.add_widget(self.rep_mode_bills_b)
+        filter_row.add_widget(self.rep_mode_prod_b)
+        layout.add_widget(filter_row)
+
+        # แถวจัดการ: ยกเลิกบิล (Void) / CSV / สำรอง DB / กู้คืน DB
+        tool_row = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(3))
+        void_b = xp_button("ยกเลิกบิล", bg=C_DANGER, fg=C_WHITE, font_size=11)
+        void_b.bind(on_release=self.open_void_bill_popup)
+        csv_b = xp_button("CSV", bg=C_XP_GREEN, fg=C_WHITE, font_size=11)
+        csv_b.bind(on_release=self.export_csv)
+        bak_b = xp_button("สำรอง DB", bg=C_XP_BLUE, fg=C_WHITE, font_size=11)
+        bak_b.bind(on_release=self.backup_database)
+        res_b = xp_button("กู้คืน DB", bg=C_XP_ORANGE, fg=C_WHITE, font_size=11)
+        res_b.bind(on_release=self.restore_database)
+        tool_row.add_widget(void_b)
+        tool_row.add_widget(csv_b)
+        tool_row.add_widget(bak_b)
+        tool_row.add_widget(res_b)
+        layout.add_widget(tool_row)
+
+        self.rep_summary_lbl = Label(
+            text="ยอดขายรวม: 0.00 ฿ | กำไรสุทธิ: 0.00 ฿",
+            font_size=dp(12), bold=True, color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(24)
+        )
         layout.add_widget(self.rep_summary_lbl)
 
         self.sales_display = TextInput(readonly=True, font_size=dp(12), background_color=C_WHITE, foreground_color=C_BLACK)
@@ -1474,68 +1890,151 @@ class SmartPOSMobileApp(App):
         scr.add_widget(layout)
         return scr
 
+    def _set_report_period(self, period):
+        self.report_period = period
+        self.per_today_b.background_color = C_XP_ORANGE if period == "today" else C_XP_DARK_BLUE
+        self.per_month_b.background_color = C_XP_ORANGE if period == "month" else C_XP_DARK_BLUE
+        self.per_all_b.background_color = C_XP_ORANGE if period == "all" else C_XP_DARK_BLUE
+        self.refresh_sales_list()
+
     def _set_report_mode(self, mode):
         self.report_view_mode = mode
-        self.rep_mode_bills_b.background_color = C_XP_ORANGE if mode == "bills" else C_XP_DARK_BLUE
-        self.rep_mode_prod_b.background_color = C_XP_ORANGE if mode == "products" else C_XP_DARK_BLUE
+        self.rep_mode_bills_b.background_color = C_XP_GREEN if mode == "bills" else C_XP_BLUE
+        self.rep_mode_prod_b.background_color = C_XP_GREEN if mode == "products" else C_XP_BLUE
         self.refresh_sales_list()
 
     def save_settings(self, *_):
+        self._verify_admin_pin("บันทึกการตั้งค่าร้านค้าและพร้อมเพย์", self._do_save_settings)
+
+    def _do_save_settings(self):
         sname = self.rep_store_in.text.strip() or "XP MOBILE POS STORE"
         pp = "".join(ch for ch in self.rep_pp_in.text.strip() if ch.isdigit())
+        new_pin = "".join(ch for ch in self.rep_pin_in.text.strip() if ch.isdigit())
         if len(pp) not in (10, 13, 15):
             self.rep_summary_lbl.text = "พร้อมเพย์ต้องเป็น 10, 13 หรือ 15 หลัก"
             return
+        if len(new_pin) < 4:
+            self.rep_summary_lbl.text = "รหัส PIN ต้องมีตัวเลขอย่างน้อย 4 หลัก"
+            return
         self.db.set_setting("store_name", sname)
         self.db.set_setting("promptpay_id", pp)
-        self.rep_summary_lbl.text = f"บันทึกตั้งค่าแล้ว ({sname} | PromptPay: {pp})"
+        self.db.set_setting("admin_pin", new_pin)
+        self.rep_summary_lbl.text = f"บันทึกตั้งค่าแล้ว ({sname} | PP: {pp})"
+
+    def open_void_bill_popup(self, *_):
+        def show_void_dialog():
+            box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
+            apply_bg(box, C_BG_MAIN)
+            box.add_widget(Label(text="กรอกเลขที่ใบเสร็จที่ต้องการยกเลิก (Void):\n(ระบบจะคืนสต็อกและปรับแต้มสมาชิกกลับอัตโนมัติ)", font_size=dp(12), color=C_BLACK, size_hint_y=None, height=dp(44)))
+            rc_in = xp_input(hint="เช่น RC-261217-12345", font_size=15, size_hint_y=None, height=dp(42))
+            box.add_widget(rc_in)
+
+            pop = Popup(title="ยกเลิกบิล (Void Bill)", content=box, size_hint=(0.86, 0.42))
+
+            def do_void(*_):
+                rc = rc_in.text.strip()
+                if not rc:
+                    return
+                ok, msg = self.db.void_sale(rc)
+                self.rep_summary_lbl.text = msg
+                self.refresh_sales_list()
+                self.refresh_stock_list()
+                self.refresh_member_list()
+                pop.dismiss()
+
+            row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+            ok_b = xp_button("ยืนยันยกเลิกบิล", bg=C_DANGER, fg=C_WHITE)
+            ok_b.bind(on_release=do_void)
+            cancel_b = xp_button("ปิด", bg=C_XP_BLUE, fg=C_WHITE)
+            cancel_b.bind(on_release=pop.dismiss)
+            row.add_widget(ok_b)
+            row.add_widget(cancel_b)
+            box.add_widget(row)
+            pop.open()
+
+        self._verify_admin_pin("ยกเลิกใบเสร็จ (Void Bill)", show_void_dialog)
+
+    def backup_database(self, *_):
+        try:
+            dl_dir = self._get_public_download_dir()
+            bak_path = os.path.join(dl_dir, f"smartpos_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db")
+            self.db.conn.commit()
+            shutil.copy2(self.db.db_path, bak_path)
+            # สร้างไฟล์สำรองตัวล่าสุดชื่อคงที่ไว้ให้กู้คืนได้ทันทีด้วย
+            latest_path = os.path.join(dl_dir, "smartpos_backup_latest.db")
+            shutil.copy2(self.db.db_path, latest_path)
+            self.rep_summary_lbl.text = f"สำรองข้อมูลแล้ว: {os.path.basename(bak_path)}"
+        except Exception as e:
+            self.rep_summary_lbl.text = f"สำรองข้อมูลล้มเหลว: {e}"
+
+    def restore_database(self, *_):
+        def do_restore():
+            try:
+                dl_dir = self._get_public_download_dir()
+                latest_path = os.path.join(dl_dir, "smartpos_backup_latest.db")
+                if not os.path.exists(latest_path):
+                    self.rep_summary_lbl.text = "ไม่พบไฟล์ smartpos_backup_latest.db ในโฟลเดอร์ Download"
+                    return
+                self.db.conn.close()
+                shutil.copy2(latest_path, self.db.db_path)
+                self.db = MobilePOSDatabase(self.user_data_dir)
+                self.refresh_stock_list()
+                self.refresh_member_list()
+                self.refresh_sales_list()
+                self.rep_summary_lbl.text = "กู้คืนฐานข้อมูลจาก smartpos_backup_latest.db สำเร็จ!"
+            except Exception as e:
+                self.rep_summary_lbl.text = f"กู้คืนล้มเหลว: {e}"
+
+        self._verify_admin_pin("กู้คืนฐานข้อมูลทับข้อมูลปัจจุบัน", do_restore)
 
     def export_csv(self, *_):
-        rows = self.db.get_detailed_sales_rows()
+        rows = self.db.get_detailed_sales_rows(self.report_period)
         if not rows:
-            self.rep_summary_lbl.text = "ยังไม่มีข้อมูลยอดขาย"
+            self.rep_summary_lbl.text = "ยังไม่มีข้อมูลยอดขายในช่วงเวลานี้"
             return
-        out_path = os.path.join(self.user_data_dir, f"sales_detail_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
+        dl_dir = self._get_public_download_dir()
+        out_path = os.path.join(dl_dir, f"sales_{self.report_period}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
         with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.writer(f)
-            writer.writerow(["Receipt", "Date", "Member", "Method", "SKU", "ProductName", "UnitPrice", "Qty", "LineTotal", "BillDiscount", "BillGrandTotal"])
+            writer.writerow(["Receipt", "Date", "Status", "Member", "Method", "SKU", "ProductName", "UnitPrice", "UnitCost", "Qty", "LineTotal", "BillDiscount", "BillGrandTotal"])
             writer.writerows(rows)
-        self.rep_summary_lbl.text = f"บันทึก CSV ละเอียดแล้ว: {os.path.basename(out_path)}"
+        self.rep_summary_lbl.text = f"บันทึก CSV แล้ว: {os.path.basename(out_path)}"
 
     def refresh_sales_list(self):
-        rows = self.db.get_all_sales()
-        total = sum(r[5] for r in rows)
-        total_pcs = sum(r[3] for r in rows)
-        self.rep_summary_lbl.text = f"ยอดขายรวม {len(rows)} บิล ({total_pcs} ชิ้น): {total:,.2f} บาท"
+        b_cnt, t_qty, t_rev, t_cost, profit = self.db.get_period_profit_stats(self.report_period)
+        p_label = {"today": "วันนี้", "month": "เดือนนี้", "all": "ทั้งหมด"}.get(self.report_period, "ทั้งหมด")
+        self.rep_summary_lbl.text = f"[{p_label}] {b_cnt} บิล ({t_qty} ชิ้น) | ขาย {t_rev:,.2f} ฿ | กำไร {profit:,.2f} ฿"
 
+        rows = self.db.get_sales_by_period(self.report_period)
         if not rows:
-            self.sales_display.text = "ยังไม่มีรายการขาย"
+            self.sales_display.text = f"ยังไม่มีรายการขายในช่วง ({p_label})"
             return
 
         if self.report_view_mode == "products":
-            prod_rows = self.db.get_product_sales_summary()
+            prod_rows = self.db.get_product_sales_summary(self.report_period)
             if not prod_rows:
-                self.sales_display.text = "ยังไม่มีข้อมูลยอดขายรายสินค้า (บิลเก่าก่อนอัปเดตจะไม่แสดงรายตัว)"
+                self.sales_display.text = "ยังไม่มีข้อมูลยอดขายรายสินค้า"
                 return
-            lines = ["=== สรุปยอดขายแยกตามรายการสินค้า ==="]
-            for idx, (sku, name, p_qty, p_rev) in enumerate(prod_rows, start=1):
+            lines = [f"=== สรุปยอดขายและกำไรรายสินค้า ({p_label}) ==="]
+            for idx, (sku, name, p_qty, p_rev, p_prof) in enumerate(prod_rows, start=1):
                 lines.append(f"{idx}. {name} [{sku}]")
-                lines.append(f"    ขายได้: {p_qty} ชิ้น | รวมเป็นเงิน: {p_rev:,.2f} บาท")
+                lines.append(f"    ขาย: {p_qty} ชิ้น | ยอดขาย: {p_rev:,.2f} ฿ | กำไร: {p_prof:,.2f} ฿")
             self.sales_display.text = "\n".join(lines)
         else:
             lines = []
             for r in rows:
-                rc_no, dt_str, mem_ph, t_items, disc, grand, pay_m = r
+                rc_no, dt_str, mem_ph, t_items, disc, grand, pay_m, status = r
+                void_tag = " [ยกเลิกแล้ว/VOID]" if status == "VOIDED" else ""
                 mem_tag = f" | สมาชิก: {mem_ph}" if mem_ph else ""
                 disc_tag = f" (ลด -{disc:,.2f})" if disc > 0 else ""
-                lines.append(f"[{rc_no}] {dt_str[5:16]} | {pay_m}{mem_tag}")
+                lines.append(f"[{rc_no}]{void_tag} {dt_str[5:16]} | {pay_m}{mem_tag}")
                 items = self.db.get_sale_items(rc_no)
                 if items:
-                    for sku, name, price, qty, l_tot in items:
+                    for sku, name, price, cost, qty, l_tot in items:
                         lines.append(f"   • {name} x{qty} (@{price:,.2f}) = {l_tot:,.2f} ฿")
                 else:
-                    lines.append(f"   • (บิลก่อนอัปเดตระบบ: จำนวน {t_items} ชิ้น)")
-                lines.append(f"   ยอดสุทธิบิลนี้: {grand:,.2f} ฿{disc_tag}")
+                    lines.append(f"   • (บิลเก่า: จำนวน {t_items} ชิ้น)")
+                lines.append(f"   ยอดสุทธิ: {grand:,.2f} ฿{disc_tag}")
                 lines.append("-" * 38)
             self.sales_display.text = "\n".join(lines)
 
