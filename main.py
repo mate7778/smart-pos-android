@@ -111,25 +111,20 @@ def _load_pil_font(size: int):
 
 
 def create_thai_qr_card_texture(payload: str, store_name: str, pp_id: str, amount: float) -> Texture:
-    # สร้างป้าย THAI QR PAYMENT / PromptPay มาตรฐานธนาคาร
     W, H = 560, 740
-    navy = (17, 53, 102, 255)       # #113566 สีน้ำเงินมาตรฐาน Thai QR
-    teal = (0, 168, 150, 255)       # สีเขียวมุมสัญลักษณ์ QR
-    pp_blue = (0, 61, 115, 255)     # สีน้ำเงินโลโก้ PromptPay
+    navy = (17, 53, 102, 255)
+    teal = (0, 168, 150, 255)
+    pp_blue = (0, 61, 115, 255)
     card_bg = (248, 249, 250, 255)
     border_col = (210, 215, 222, 255)
 
     card = PILImage.new("RGBA", (W, H), card_bg)
     draw = ImageDraw.Draw(card)
-
-    # กรอบนอกป้าย
     draw.rectangle([0, 0, W - 1, H - 1], outline=border_col, width=4)
 
-    # 1. แถบหัว THAI QR PAYMENT สีน้ำเงินเข้มด้านบน
     header_h = 115
     draw.rectangle([0, 0, W, header_h], fill=navy)
 
-    # วาดไอคอน THAI QR ทางซ้ายของหัวป้าย
     ix, iy, isz = 125, 24, 66
     draw.rounded_rectangle([ix, iy, ix + isz, iy + isz], radius=10, outline="white", width=5)
     draw.rectangle([ix + 14, iy + 14, ix + 30, iy + 30], fill="white")
@@ -142,7 +137,6 @@ def create_thai_qr_card_texture(payload: str, store_name: str, pp_id: str, amoun
     draw.text((212, 24), "THAI QR", fill="white", font=f_head1)
     draw.text((212, 58), "PAYMENT", fill="white", font=f_head2)
 
-    # 2. กล่องป้ายโลโก้ PromptPay พร้อมเพย์
     box_w, box_h = 220, 56
     bx1 = (W - box_w) // 2
     by1 = header_h + 22
@@ -154,7 +148,6 @@ def create_thai_qr_card_texture(payload: str, store_name: str, pp_id: str, amoun
     draw.rectangle([bx1 + 112, by1 + 22, bx1 + 198, by1 + 50], fill=pp_blue)
     draw.text((bx1 + 120, by1 + 21), "Pay", fill="white", font=f_pp_bold)
 
-    # 3. สร้าง QR Code ความละเอียดสูง (ERROR_CORRECT_H เพื่อให้วางโลโก้ตรงกลางได้และสแกนติด 100%)
     qr = qrcode.QRCode(
         version=None,
         error_correction=qrcode.constants.ERROR_CORRECT_H,
@@ -167,7 +160,6 @@ def create_thai_qr_card_texture(payload: str, store_name: str, pp_id: str, amoun
     qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGBA")
     qr_img = qr_img.resize((qr_size, qr_size), PILImage.NEAREST)
 
-    # วาดตราสัญลักษณ์ Thai QR ตรงกลางคิวอาร์โค้ดเหมือนป้ายธนาคาร
     qdraw = ImageDraw.Draw(qr_img)
     cx, cy = qr_size // 2, qr_size // 2
     badge = 46
@@ -181,7 +173,6 @@ def create_thai_qr_card_texture(payload: str, store_name: str, pp_id: str, amoun
     qy = by1 + box_h + 18
     card.paste(qr_img, (qx, qy))
 
-    # 4. ชื่อร้านค้า + เลขบัญชีพร้อมเพย์ + ยอดเงินด้านล่างป้าย
     f_store = _load_pil_font(28)
     f_acc = _load_pil_font(20)
     f_amt = _load_pil_font(26)
@@ -208,9 +199,6 @@ def create_thai_qr_card_texture(payload: str, store_name: str, pp_id: str, amoun
     return tex
 
 
-# ==============================================================================
-# Pure-Python Multi-Scale EAN-13 / EAN-8 / UPC-A Decoder
-# ==============================================================================
 EAN_L = {
     "0001101": "0", "0011001": "1", "0010011": "2", "0111101": "3", "0100011": "4",
     "0110001": "5", "0101111": "6", "0111011": "7", "0110111": "8", "0001011": "9"
@@ -350,8 +338,6 @@ def _scan_1d_row(row_vals) -> str:
 
 
 def decode_barcode_pil(pil_gray: PILImage.Image) -> str:
-    # เฉลี่ยแนวตั้ง 5 พิกเซล (Box blur 1D) เพื่อลด Noise ของกล้องมือถือแล้วเพิ่ม Contrast
-    w, h = pil_gray.size
     enhanced = ImageOps.autocontrast(pil_gray, cutoff=2)
     for img in (enhanced, enhanced.rotate(90, expand=True)):
         iw, ih = img.size
@@ -405,6 +391,17 @@ class MobilePOSDatabase:
                 payment_method TEXT DEFAULT 'CASH',
                 cash_received REAL NOT NULL,
                 change_amount REAL NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS sale_items (
+                item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                receipt_no TEXT NOT NULL,
+                sku TEXT NOT NULL,
+                name TEXT NOT NULL,
+                price REAL NOT NULL,
+                qty INTEGER NOT NULL,
+                line_total REAL NOT NULL
             )
         """)
         cur.execute("""
@@ -485,7 +482,7 @@ class MobilePOSDatabase:
         cur.execute("SELECT phone, name, points FROM members ORDER BY points DESC, phone ASC")
         return cur.fetchall()
 
-    def save_sale(self, receipt_no, mem_phone, total_items, disc, grand_total, method, cash, change):
+    def save_sale(self, receipt_no, mem_phone, total_items, disc, grand_total, method, cash, change, items_dict=None):
         cur = self.conn.cursor()
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cur.execute("""
@@ -495,6 +492,14 @@ class MobilePOSDatabase:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (receipt_no, now_str, mem_phone, int(total_items), float(disc),
               float(grand_total), method, float(cash), float(change)))
+        if items_dict:
+            for sku, it in items_dict.items():
+                qty = int(it["qty"])
+                price = float(it["price"])
+                cur.execute("""
+                    INSERT INTO sale_items (receipt_no, sku, name, price, qty, line_total)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (receipt_no, str(sku), str(it["name"]), price, qty, price * qty))
         self.conn.commit()
 
     def get_all_sales(self):
@@ -502,6 +507,37 @@ class MobilePOSDatabase:
         cur.execute("""
             SELECT receipt_no, created_at, member_phone, total_items, discount_amount, grand_total, payment_method
             FROM sales_history ORDER BY sale_id DESC
+        """)
+        return cur.fetchall()
+
+    def get_sale_items(self, receipt_no):
+        cur = self.conn.cursor()
+        cur.execute("""
+            SELECT sku, name, price, qty, line_total
+            FROM sale_items WHERE receipt_no = ? ORDER BY item_id ASC
+        """, (str(receipt_no),))
+        return cur.fetchall()
+
+    def get_product_sales_summary(self):
+        cur = self.conn.cursor()
+        cur.execute("""
+            SELECT sku, name, SUM(qty) AS total_qty, SUM(line_total) AS total_rev
+            FROM sale_items
+            GROUP BY sku, name
+            ORDER BY total_qty DESC, total_rev DESC
+        """)
+        return cur.fetchall()
+
+    def get_detailed_sales_rows(self):
+        cur = self.conn.cursor()
+        cur.execute("""
+            SELECT s.receipt_no, s.created_at, s.member_phone, s.payment_method,
+                   COALESCE(i.sku, '-'), COALESCE(i.name, '(บิลเก่าไม่มีรายละเอียดสินค้า)'),
+                   COALESCE(i.price, 0), COALESCE(i.qty, s.total_items), COALESCE(i.line_total, s.grand_total),
+                   s.discount_amount, s.grand_total
+            FROM sales_history s
+            LEFT JOIN sale_items i ON s.receipt_no = i.receipt_no
+            ORDER BY s.sale_id DESC, i.item_id ASC
         """)
         return cur.fetchall()
 
@@ -558,6 +594,7 @@ class SmartPOSMobileApp(App):
         self.scanner_popup = None
         self.cam_rotation_offset = 0
         self.af_event = None
+        self.report_view_mode = "bills"  # "bills" หรือ "products"
 
         if platform == "android":
             try:
@@ -651,7 +688,6 @@ class SmartPOSMobileApp(App):
         cam_obj = getattr(self.camera_widget, "_camera", None)
         if cam_obj is None:
             return None
-        # Kivy CameraAndroid เก็บ android.hardware.Camera ไว้ที่ _device (หรือ _android_camera ในบางรุ่น)
         return getattr(cam_obj, "_device", None) or getattr(cam_obj, "_android_camera", None)
 
     def _enable_android_autofocus(self, torch=False):
@@ -663,7 +699,6 @@ class SmartPOSMobileApp(App):
                 params = android_cam.getParameters()
                 focus_modes = params.getSupportedFocusModes()
                 if focus_modes is not None:
-                    # ให้ความสำคัญกับ continuous-picture และ macro เพื่อให้โฟกัสบาร์โค้ดระยะใกล้ได้คมชัด
                     for mode_name in ("continuous-picture", "continuous-video", "macro", "auto"):
                         if focus_modes.contains(mode_name):
                             params.setFocusMode(mode_name)
@@ -761,7 +796,6 @@ class SmartPOSMobileApp(App):
             red_line.points = [cx - w * 0.42, cy, cx + w * 0.42, cy]
 
         guide_overlay.bind(pos=update_guide, size=update_guide)
-        # แตะที่ภาพกล้องเพื่อสั่ง Auto-Focus ตรงจุดนั้นทันที
         cam_stage.bind(on_touch_down=lambda inst, touch: self._trigger_tap_focus() if inst.collide_point(*touch.pos) else None)
         cam_stage.add_widget(guide_overlay)
         root_box.add_widget(cam_stage)
@@ -826,7 +860,6 @@ class SmartPOSMobileApp(App):
             if hasattr(self, "_update_cam_rot_fn"):
                 Clock.schedule_once(lambda dt: self._update_cam_rot_fn(), 0.1)
             Clock.schedule_once(lambda dt: self._enable_android_autofocus(torch=False), 0.5)
-            # กระตุ้น Auto-Focus ซ้ำทุก 1.8 วินาทีระหว่างเปิดหน้าต่างสแกน
             self.af_event = Clock.schedule_interval(self._periodic_autofocus, 1.8)
         except Exception as e:
             self.popup_scan_status.text = f"เปิดกล้องไม่สำเร็จ: {e}"
@@ -925,7 +958,6 @@ class SmartPOSMobileApp(App):
             pixels = tex.pixels
             code = ""
 
-            # 1) ลองอ่านผ่าน GMS Vision Detector (ถ้าเครื่องพร้อมใช้งาน)
             if platform == "android":
                 detector = self._init_gms_barcode_detector()
                 if detector is not None:
@@ -939,7 +971,6 @@ class SmartPOSMobileApp(App):
                         if bc and bc.rawValue:
                             code = str(bc.rawValue).strip()
 
-            # 2) อ่านด้วย Pure-Python Multi-Scale EAN-13 / EAN-8 (ไม่พึ่งไฟล์ภายนอก 100%)
             if not code:
                 pil_img = PILImage.frombytes("RGBA", (w, h), pixels).convert("L")
                 if HAS_ZBAR:
@@ -1238,8 +1269,8 @@ class SmartPOSMobileApp(App):
                 if mem_phone:
                     new_pts = self.db.update_member_points_delta(mem_phone, earned_pts - used_pts)
 
-                self.db.save_sale(rc_no, mem_phone, qty, disc, grand, pay_label, cash_val, change_val)
-                items_snap = dict(self.cart)
+                items_snap = {k: dict(v) for k, v in self.cart.items()}
+                self.db.save_sale(rc_no, mem_phone, qty, disc, grand, pay_label, cash_val, change_val, items_snap)
                 pop.dismiss()
                 self.clear_cart()
                 self.show_receipt_popup(rc_no, items_snap, subtotal, disc, grand, pay_label, cash_val, change_val, mem_phone, mem_name, used_pts, earned_pts, new_pts)
@@ -1412,19 +1443,25 @@ class SmartPOSMobileApp(App):
         scr = Screen(name="report")
         layout = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
 
-        self.rep_store_in = xp_input(hint="ชื่อร้านค้าบนใบเสร็จและป้าย QR", size_hint_y=None, height=dp(40))
+        self.rep_store_in = xp_input(hint="ชื่อร้านค้าบนใบเสร็จและป้าย QR", size_hint_y=None, height=dp(38))
         self.rep_store_in.text = self.db.get_setting("store_name", "XP MOBILE POS STORE")
-        self.rep_pp_in = xp_input(hint="เบอร์พร้อมเพย์ / เลขผู้เสียภาษีรับเงิน QR", size_hint_y=None, height=dp(40))
+        self.rep_pp_in = xp_input(hint="เบอร์พร้อมเพย์ / เลขผู้เสียภาษีรับเงิน QR", size_hint_y=None, height=dp(38))
         self.rep_pp_in.text = self.db.get_setting("promptpay_id", "0812345678")
         layout.add_widget(self.rep_store_in)
         layout.add_widget(self.rep_pp_in)
 
-        btn_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
-        save_set_b = xp_button("บันทึกตั้งค่า", bg=C_XP_BLUE, fg=C_WHITE)
+        btn_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(4))
+        save_set_b = xp_button("บันทึกตั้งค่า", bg=C_XP_BLUE, fg=C_WHITE, font_size=12)
         save_set_b.bind(on_release=self.save_settings)
-        csv_b = xp_button("ส่งออก CSV", bg=C_XP_GREEN, fg=C_WHITE)
+        self.rep_mode_bills_b = xp_button("รายบิล+สินค้า", bg=C_XP_ORANGE, fg=C_WHITE, font_size=12)
+        self.rep_mode_bills_b.bind(on_release=lambda *_: self._set_report_mode("bills"))
+        self.rep_mode_prod_b = xp_button("สรุปตามสินค้า", bg=C_XP_DARK_BLUE, fg=C_WHITE, font_size=12)
+        self.rep_mode_prod_b.bind(on_release=lambda *_: self._set_report_mode("products"))
+        csv_b = xp_button("ส่งออก CSV", bg=C_XP_GREEN, fg=C_WHITE, font_size=12)
         csv_b.bind(on_release=self.export_csv)
         btn_row.add_widget(save_set_b)
+        btn_row.add_widget(self.rep_mode_bills_b)
+        btn_row.add_widget(self.rep_mode_prod_b)
         btn_row.add_widget(csv_b)
         layout.add_widget(btn_row)
 
@@ -1437,6 +1474,12 @@ class SmartPOSMobileApp(App):
         scr.add_widget(layout)
         return scr
 
+    def _set_report_mode(self, mode):
+        self.report_view_mode = mode
+        self.rep_mode_bills_b.background_color = C_XP_ORANGE if mode == "bills" else C_XP_DARK_BLUE
+        self.rep_mode_prod_b.background_color = C_XP_ORANGE if mode == "products" else C_XP_DARK_BLUE
+        self.refresh_sales_list()
+
     def save_settings(self, *_):
         sname = self.rep_store_in.text.strip() or "XP MOBILE POS STORE"
         pp = "".join(ch for ch in self.rep_pp_in.text.strip() if ch.isdigit())
@@ -1448,23 +1491,53 @@ class SmartPOSMobileApp(App):
         self.rep_summary_lbl.text = f"บันทึกตั้งค่าแล้ว ({sname} | PromptPay: {pp})"
 
     def export_csv(self, *_):
-        rows = self.db.get_all_sales()
+        rows = self.db.get_detailed_sales_rows()
         if not rows:
             self.rep_summary_lbl.text = "ยังไม่มีข้อมูลยอดขาย"
             return
-        out_path = os.path.join(self.user_data_dir, f"sales_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
+        out_path = os.path.join(self.user_data_dir, f"sales_detail_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
         with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.writer(f)
-            writer.writerow(["Receipt", "Date", "Member", "Items", "Discount", "GrandTotal", "Method"])
+            writer.writerow(["Receipt", "Date", "Member", "Method", "SKU", "ProductName", "UnitPrice", "Qty", "LineTotal", "BillDiscount", "BillGrandTotal"])
             writer.writerows(rows)
-        self.rep_summary_lbl.text = f"บันทึก CSV แล้ว: {os.path.basename(out_path)}"
+        self.rep_summary_lbl.text = f"บันทึก CSV ละเอียดแล้ว: {os.path.basename(out_path)}"
 
     def refresh_sales_list(self):
         rows = self.db.get_all_sales()
         total = sum(r[5] for r in rows)
-        self.rep_summary_lbl.text = f"ยอดขายรวม {len(rows)} บิล: {total:,.2f} บาท"
-        lines = [f"{r[0]} | {r[1][5:16]} | {r[6]} | {r[5]:,.2f} ฿" for r in rows]
-        self.sales_display.text = "\n".join(lines) if lines else "ยังไม่มีรายการขาย"
+        total_pcs = sum(r[3] for r in rows)
+        self.rep_summary_lbl.text = f"ยอดขายรวม {len(rows)} บิล ({total_pcs} ชิ้น): {total:,.2f} บาท"
+
+        if not rows:
+            self.sales_display.text = "ยังไม่มีรายการขาย"
+            return
+
+        if self.report_view_mode == "products":
+            prod_rows = self.db.get_product_sales_summary()
+            if not prod_rows:
+                self.sales_display.text = "ยังไม่มีข้อมูลยอดขายรายสินค้า (บิลเก่าก่อนอัปเดตจะไม่แสดงรายตัว)"
+                return
+            lines = ["=== สรุปยอดขายแยกตามรายการสินค้า ==="]
+            for idx, (sku, name, p_qty, p_rev) in enumerate(prod_rows, start=1):
+                lines.append(f"{idx}. {name} [{sku}]")
+                lines.append(f"    ขายได้: {p_qty} ชิ้น | รวมเป็นเงิน: {p_rev:,.2f} บาท")
+            self.sales_display.text = "\n".join(lines)
+        else:
+            lines = []
+            for r in rows:
+                rc_no, dt_str, mem_ph, t_items, disc, grand, pay_m = r
+                mem_tag = f" | สมาชิก: {mem_ph}" if mem_ph else ""
+                disc_tag = f" (ลด -{disc:,.2f})" if disc > 0 else ""
+                lines.append(f"[{rc_no}] {dt_str[5:16]} | {pay_m}{mem_tag}")
+                items = self.db.get_sale_items(rc_no)
+                if items:
+                    for sku, name, price, qty, l_tot in items:
+                        lines.append(f"   • {name} x{qty} (@{price:,.2f}) = {l_tot:,.2f} ฿")
+                else:
+                    lines.append(f"   • (บิลก่อนอัปเดตระบบ: จำนวน {t_items} ชิ้น)")
+                lines.append(f"   ยอดสุทธิบิลนี้: {grand:,.2f} ฿{disc_tag}")
+                lines.append("-" * 38)
+            self.sales_display.text = "\n".join(lines)
 
 
 if __name__ == "__main__":
