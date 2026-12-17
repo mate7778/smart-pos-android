@@ -482,11 +482,6 @@ class MobilePOSDatabase:
         """, (str(sku), str(name), str(detail), float(price), float(cost), int(stock)))
         self.conn.commit()
 
-    def adjust_product_stock(self, sku, delta):
-        cur = self.conn.cursor()
-        cur.execute("UPDATE products SET stock = MAX(0, COALESCE(stock, 0) + ?) WHERE sku = ?", (int(delta), str(sku)))
-        self.conn.commit()
-
     def get_product(self, sku):
         cur = self.conn.cursor()
         cur.execute("SELECT sku, name, detail, price, COALESCE(cost, 0), COALESCE(stock, 0) FROM products WHERE sku = ?", (str(sku),))
@@ -559,7 +554,6 @@ class MobilePOSDatabase:
                     INSERT INTO sale_items (receipt_no, sku, name, price, cost, qty, line_total)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                 """, (receipt_no, str(sku), str(it["name"]), price, cost, qty, price * qty))
-                # ตัดสต็อกคงเหลืออัตโนมัติ
                 cur.execute("UPDATE products SET stock = MAX(0, COALESCE(stock, 0) - ?) WHERE sku = ?", (qty, str(sku)))
         self.conn.commit()
 
@@ -576,12 +570,10 @@ class MobilePOSDatabase:
         if status == "VOIDED":
             return False, "บิลนี้ถูกยกเลิกไปแล้ว"
 
-        # คืนสต็อกสินค้ากลับเข้าคลัง
         cur.execute("SELECT sku, qty FROM sale_items WHERE receipt_no = ?", (str(receipt_no),))
         for sku, qty in cur.fetchall():
             cur.execute("UPDATE products SET stock = COALESCE(stock, 0) + ? WHERE sku = ?", (int(qty), str(sku)))
 
-        # คืนแต้มที่ใช้และหักแต้มที่ได้จากบิลนี้
         if mem_phone:
             delta_pts = int(used_pts) - int(earned_pts)
             cur.execute("UPDATE members SET points = MAX(0, points + ?) WHERE phone = ?", (delta_pts, mem_phone))
@@ -708,7 +700,7 @@ class SmartPOSMobileApp(App):
         self.db = MobilePOSDatabase(self.user_data_dir)
 
         self.cart = {}
-        self.held_bills = []  # รายการพักบิลชั่วคราว
+        self.held_bills = []
         self.active_member = None
         self.redeemed_points = 0
         self.last_scan_code = ""
@@ -723,6 +715,7 @@ class SmartPOSMobileApp(App):
         self.af_event = None
         self.report_view_mode = "bills"
         self.report_period = "today"
+        self.camera_widget = None
 
         if platform == "android":
             try:
@@ -753,17 +746,12 @@ class SmartPOSMobileApp(App):
         header.add_widget(self.cam_toggle_btn)
         root.add_widget(header)
 
-        self.camera_widget = None
-        self._bind_camera_orientation_fix()
-
         self.sm = ScreenManager()
         self.sm.add_widget(self._build_pos_screen())
         self.sm.add_widget(self._build_stock_screen())
         self.sm.add_widget(self._build_member_screen())
         self.sm.add_widget(self._build_report_screen())
         root.add_widget(self.sm)
-
-        # lazy camera init
 
         nav = GridLayout(cols=4, size_hint_y=None, height=dp(48), spacing=dp(2), padding=dp(2))
         apply_bg(nav, C_XP_DARK_BLUE)
@@ -798,6 +786,12 @@ class SmartPOSMobileApp(App):
                 return dl
         return self.user_data_dir
 
+    def _copy_binary_file(self, src_path: str, dst_path: str):
+        with open(src_path, "rb") as rf:
+            data = rf.read()
+        with open(dst_path, "wb") as wf:
+            wf.write(data)
+
     def _verify_admin_pin(self, action_title: str, on_success):
         saved_pin = self.db.get_setting("admin_pin", "1234")
         box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
@@ -828,9 +822,6 @@ class SmartPOSMobileApp(App):
         box.add_widget(row)
         pop.open()
 
-    # --------------------------------------------------------------------------
-    # Camera & Barcode Scanner
-    # --------------------------------------------------------------------------
     def _bind_camera_orientation_fix(self):
         if self.camera_widget is None:
             return
@@ -860,6 +851,8 @@ class SmartPOSMobileApp(App):
             self._update_cam_rot_fn()
 
     def _get_real_android_camera(self):
+        if self.camera_widget is None:
+            return None
         cam_obj = getattr(self.camera_widget, "_camera", None)
         if cam_obj is None:
             return None
@@ -943,6 +936,29 @@ class SmartPOSMobileApp(App):
         except Exception:
             pass
 
+    def _destroy_camera_widget(self):
+        self.cam_enabled = False
+        self.torch_on = False
+        if self.af_event is not None:
+            self.af_event.cancel()
+            self.af_event = None
+        if self.camera_widget is not None:
+            try:
+                self._enable_android_autofocus(torch=False)
+                self.camera_widget.play = False
+                core_cam = getattr(self.camera_widget, "_camera", None)
+                if core_cam is not None and hasattr(core_cam, "stop"):
+                    core_cam.stop()
+                android_cam = self._get_real_android_camera()
+                if android_cam is not None:
+                    android_cam.stopPreview()
+                    android_cam.release()
+            except Exception:
+                pass
+            if self.camera_widget.parent:
+                self.camera_widget.parent.remove_widget(self.camera_widget)
+            self.camera_widget = None
+
     def open_big_scanner_popup(self, target="pos"):
         self.scan_target_mode = target
         if self.scanner_popup is not None:
@@ -1011,22 +1027,7 @@ class SmartPOSMobileApp(App):
         self.scanner_popup = pop
 
         def close_scanner(*_):
-            self.cam_enabled = False
-            self.torch_on = False
-            if self.af_event is not None:
-                self.af_event.cancel()
-                self.af_event = None
-            try:
-                self._enable_android_autofocus(torch=False)
-                self.camera_widget.play = False
-            except Exception:
-                pass
-            if self.camera_widget.parent:
-                self.camera_widget.parent.remove_widget(self.camera_widget)
-            if self.sm.current == "stock":
-                self.stock_cam_holder.add_widget(self.camera_widget)
-            else:
-                # lazy camera init
+            self._destroy_camera_widget()
             self.scanner_popup = None
             pop.dismiss()
 
@@ -1047,22 +1048,7 @@ class SmartPOSMobileApp(App):
         self._play_beep_and_vibrate()
         if self.scanner_popup is not None:
             pop = self.scanner_popup
-            self.cam_enabled = False
-            self.torch_on = False
-            if self.af_event is not None:
-                self.af_event.cancel()
-                self.af_event = None
-            try:
-                self._enable_android_autofocus(torch=False)
-                self.camera_widget.play = False
-            except Exception:
-                pass
-            if self.camera_widget.parent:
-                self.camera_widget.parent.remove_widget(self.camera_widget)
-            if self.sm.current == "stock":
-                self.stock_cam_holder.add_widget(self.camera_widget)
-            else:
-                # lazy camera init
+            self._destroy_camera_widget()
             self.scanner_popup = None
             pop.dismiss()
 
@@ -1124,9 +1110,6 @@ class SmartPOSMobileApp(App):
         except Exception:
             pass
 
-    # --------------------------------------------------------------------------
-    # Screen Layout & Navigation
-    # --------------------------------------------------------------------------
     def on_window_resize(self, win, size):
         w, h = size
         is_landscape = w > h
@@ -1151,49 +1134,17 @@ class SmartPOSMobileApp(App):
             self.stock_left_col.height = dp(215)
             self.stock_right_col.size_hint = (1, 1)
 
-    def _destroy_camera_widget(self):
-        self.cam_enabled = False
-        self.torch_on = False
-        if self.af_event is not None:
-            self.af_event.cancel()
-            self.af_event = None
-        if self.camera_widget is not None:
-            try:
-                self._enable_android_autofocus(torch=False)
-                self.camera_widget.play = False
-                core_cam = getattr(self.camera_widget, "_camera", None)
-                if core_cam is not None and hasattr(core_cam, "stop"):
-                    core_cam.stop()
-                android_cam = self._get_real_android_camera()
-                if android_cam is not None:
-                    android_cam.stopPreview()
-                    android_cam.release()
-            except Exception:
-                pass
-            if self.camera_widget.parent:
-                self.camera_widget.parent.remove_widget(self.camera_widget)
-            self.camera_widget = None
-
-    def _attach_camera_to(self, holder):
-        pass
-
     def switch_screen(self, screen_name):
         self.sm.current = screen_name
         for name, btn in self.nav_buttons.items():
             btn.background_color = C_XP_GREEN if name == screen_name else C_XP_BLUE
-        if screen_name == "pos":
-            self._attach_camera_to(self.pos_cam_holder)
-        elif screen_name == "stock":
-            self._attach_camera_to(self.stock_cam_holder)
+        if screen_name == "stock":
             self.refresh_stock_list()
         elif screen_name == "members":
             self.refresh_member_list()
         elif screen_name == "report":
             self.refresh_sales_list()
 
-    # --------------------------------------------------------------------------
-    # 1. POS Screen (คิดเงิน + เลือกสินค้าด่วน + พักบิล)
-    # --------------------------------------------------------------------------
     def _build_pos_screen(self):
         scr = Screen(name="pos")
         self.pos_root = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(6))
@@ -1221,8 +1172,6 @@ class SmartPOSMobileApp(App):
         self.pos_hero_box.add_widget(self.hero_sub_lbl)
         self.pos_hero_box.add_widget(self.hero_price_lbl)
         self.pos_left_col.add_widget(self.pos_hero_box)
-
-        self.pos_cam_holder = BoxLayout(size_hint_y=None, height=0)
 
         scan_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(4))
         self.pos_sku_in = xp_input(hint="รหัสบาร์โค้ด", font_size=14)
@@ -1539,7 +1488,6 @@ class SmartPOSMobileApp(App):
                 cash_in = xp_input(hint=f"{grand:.2f}", font_size=18, size_hint_y=None, height=dp(44))
                 content.add_widget(cash_in)
 
-                # ปุ่มลัดธนบัตร 100 / 500 / 1000 / จ่ายพอดี
                 quick_row = GridLayout(cols=4, size_hint_y=None, height=dp(38), spacing=dp(4))
                 for label_txt, val_amt in [("พอดี", grand), ("100 ฿", 100), ("500 ฿", 500), ("1,000 ฿", 1000)]:
                     qb = xp_button(label_txt, bg=C_XP_BLUE, fg=C_WHITE, font_size=12)
@@ -1699,9 +1647,6 @@ class SmartPOSMobileApp(App):
         box.add_widget(act_row)
         pop.open()
 
-    # --------------------------------------------------------------------------
-    # 2. Stock Screen (คลังสินค้า + ราคาทุน + จำนวนสต็อกคงเหลือ)
-    # --------------------------------------------------------------------------
     def _build_stock_screen(self):
         scr = Screen(name="stock")
         self.stock_root = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(6))
@@ -1795,9 +1740,6 @@ class SmartPOSMobileApp(App):
             lines.append(f"{sku} | {name} | ขาย {price:,.2f} ฿ (ทุน {cost:,.2f}) | คงเหลือ: {stock}{low_flag}")
         self.stock_display.text = "\n".join(lines) if lines else "ยังไม่มีสินค้าในคลัง"
 
-    # --------------------------------------------------------------------------
-    # 3. Member Screen
-    # --------------------------------------------------------------------------
     def _build_member_screen(self):
         scr = Screen(name="members")
         layout = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
@@ -1843,14 +1785,10 @@ class SmartPOSMobileApp(App):
         lines = [f"{m[0]} | {m[1]} | {m[2]} แต้ม (ลด {m[2]/POINTS_PER_DISCOUNT_BAHT:,.0f} ฿)" for m in mems]
         self.member_display.text = "\n".join(lines) if lines else "ยังไม่มีรายชื่อสมาชิก"
 
-    # --------------------------------------------------------------------------
-    # 4. Report, Profit, Void Bill, Backup/Restore & Admin PIN
-    # --------------------------------------------------------------------------
     def _build_report_screen(self):
         scr = Screen(name="report")
         layout = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(4))
 
-        # แถวตั้งค่าร้าน + พร้อมเพย์ + Admin PIN
         set_row1 = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(4))
         self.rep_store_in = xp_input(hint="ชื่อร้านค้า", font_size=13)
         self.rep_store_in.text = self.db.get_setting("store_name", "XP MOBILE POS STORE")
@@ -1869,7 +1807,6 @@ class SmartPOSMobileApp(App):
         set_row2.add_widget(save_set_b)
         layout.add_widget(set_row2)
 
-        # แถวตัวกรองช่วงเวลา: วันนี้ / เดือนนี้ / ทั้งหมด + โหมดแสดงผล
         filter_row = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(3))
         self.per_today_b = xp_button("วันนี้", bg=C_XP_ORANGE, fg=C_WHITE, font_size=11)
         self.per_today_b.bind(on_release=lambda *_: self._set_report_period("today"))
@@ -1890,7 +1827,6 @@ class SmartPOSMobileApp(App):
         filter_row.add_widget(self.rep_mode_prod_b)
         layout.add_widget(filter_row)
 
-        # แถวจัดการ: ยกเลิกบิล (Void) / CSV / สำรอง DB / กู้คืน DB
         tool_row = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(3))
         void_b = xp_button("ยกเลิกบิล", bg=C_DANGER, fg=C_WHITE, font_size=11)
         void_b.bind(on_release=self.open_void_bill_popup)
@@ -1987,10 +1923,9 @@ class SmartPOSMobileApp(App):
             dl_dir = self._get_public_download_dir()
             bak_path = os.path.join(dl_dir, f"smartpos_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db")
             self.db.conn.commit()
-            with open(self.db.db_path, 'rb') as rf, open(bak_path, 'wb') as wf: wf.write(rf.read())
-            # สร้างไฟล์สำรองตัวล่าสุดชื่อคงที่ไว้ให้กู้คืนได้ทันทีด้วย
+            self._copy_binary_file(self.db.db_path, bak_path)
             latest_path = os.path.join(dl_dir, "smartpos_backup_latest.db")
-            with open(self.db.db_path, 'rb') as rf, open(latest_path, 'wb') as wf: wf.write(rf.read())
+            self._copy_binary_file(self.db.db_path, latest_path)
             self.rep_summary_lbl.text = f"สำรองข้อมูลแล้ว: {os.path.basename(bak_path)}"
         except Exception as e:
             self.rep_summary_lbl.text = f"สำรองข้อมูลล้มเหลว: {e}"
@@ -2004,7 +1939,7 @@ class SmartPOSMobileApp(App):
                     self.rep_summary_lbl.text = "ไม่พบไฟล์ smartpos_backup_latest.db ในโฟลเดอร์ Download"
                     return
                 self.db.conn.close()
-                with open(latest_path, 'rb') as rf, open(self.db.db_path, 'wb') as wf: wf.write(rf.read())
+                self._copy_binary_file(latest_path, self.db.db_path)
                 self.db = MobilePOSDatabase(self.user_data_dir)
                 self.refresh_stock_list()
                 self.refresh_member_list()
