@@ -1,6 +1,5 @@
 import os
 import csv
-import shutil
 import sqlite3
 import time
 import traceback
@@ -1988,10 +1987,10 @@ class SmartPOSMobileApp(App):
             dl_dir = self._get_public_download_dir()
             bak_path = os.path.join(dl_dir, f"smartpos_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db")
             self.db.conn.commit()
-            shutil.copy2(self.db.db_path, bak_path)
+            with open(self.db.db_path, 'rb') as rf, open(bak_path, 'wb') as wf: wf.write(rf.read())
             # สร้างไฟล์สำรองตัวล่าสุดชื่อคงที่ไว้ให้กู้คืนได้ทันทีด้วย
             latest_path = os.path.join(dl_dir, "smartpos_backup_latest.db")
-            shutil.copy2(self.db.db_path, latest_path)
+            with open(self.db.db_path, 'rb') as rf, open(latest_path, 'wb') as wf: wf.write(rf.read())
             self.rep_summary_lbl.text = f"สำรองข้อมูลแล้ว: {os.path.basename(bak_path)}"
         except Exception as e:
             self.rep_summary_lbl.text = f"สำรองข้อมูลล้มเหลว: {e}"
@@ -2005,7 +2004,7 @@ class SmartPOSMobileApp(App):
                     self.rep_summary_lbl.text = "ไม่พบไฟล์ smartpos_backup_latest.db ในโฟลเดอร์ Download"
                     return
                 self.db.conn.close()
-                shutil.copy2(latest_path, self.db.db_path)
+                with open(latest_path, 'rb') as rf, open(self.db.db_path, 'wb') as wf: wf.write(rf.read())
                 self.db = MobilePOSDatabase(self.user_data_dir)
                 self.refresh_stock_list()
                 self.refresh_member_list()
