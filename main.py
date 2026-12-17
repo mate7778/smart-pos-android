@@ -5,7 +5,7 @@ import time
 import traceback
 from datetime import datetime
 import qrcode
-from PIL import Image as PILImage
+from PIL import Image as PILImage, ImageDraw, ImageFont, ImageOps
 
 from kivy.app import App
 from kivy.core.text import LabelBase
@@ -100,22 +100,273 @@ def generate_promptpay_payload(target: str, amount: float) -> str:
     return payload + crc16_ccitt(payload.encode("ascii"))
 
 
-def create_qr_texture(payload: str, size=320) -> Texture:
+def _load_pil_font(size: int):
+    for fpath in ("tahoma.ttf", "/system/fonts/DroidSansThai.ttf", "/system/fonts/NotoSansThai-Regular.ttf", "/system/fonts/Roboto-Regular.ttf"):
+        if os.path.exists(fpath):
+            try:
+                return ImageFont.truetype(fpath, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def create_thai_qr_card_texture(payload: str, store_name: str, pp_id: str, amount: float) -> Texture:
+    # สร้างป้าย THAI QR PAYMENT / PromptPay มาตรฐานธนาคาร
+    W, H = 560, 740
+    navy = (17, 53, 102, 255)       # #113566 สีน้ำเงินมาตรฐาน Thai QR
+    teal = (0, 168, 150, 255)       # สีเขียวมุมสัญลักษณ์ QR
+    pp_blue = (0, 61, 115, 255)     # สีน้ำเงินโลโก้ PromptPay
+    card_bg = (248, 249, 250, 255)
+    border_col = (210, 215, 222, 255)
+
+    card = PILImage.new("RGBA", (W, H), card_bg)
+    draw = ImageDraw.Draw(card)
+
+    # กรอบนอกป้าย
+    draw.rectangle([0, 0, W - 1, H - 1], outline=border_col, width=4)
+
+    # 1. แถบหัว THAI QR PAYMENT สีน้ำเงินเข้มด้านบน
+    header_h = 115
+    draw.rectangle([0, 0, W, header_h], fill=navy)
+
+    # วาดไอคอน THAI QR ทางซ้ายของหัวป้าย
+    ix, iy, isz = 125, 24, 66
+    draw.rounded_rectangle([ix, iy, ix + isz, iy + isz], radius=10, outline="white", width=5)
+    draw.rectangle([ix + 14, iy + 14, ix + 30, iy + 30], fill="white")
+    draw.rectangle([ix + 36, iy + 14, ix + 52, iy + 30], fill="white")
+    draw.rectangle([ix + 14, iy + 36, ix + 30, iy + 52], fill="white")
+    draw.polygon([(ix + 38, iy + 38), (ix + isz + 10, iy + isz + 6), (ix + 38, iy + isz + 6)], fill=teal)
+
+    f_head1 = _load_pil_font(27)
+    f_head2 = _load_pil_font(25)
+    draw.text((212, 24), "THAI QR", fill="white", font=f_head1)
+    draw.text((212, 58), "PAYMENT", fill="white", font=f_head2)
+
+    # 2. กล่องป้ายโลโก้ PromptPay พร้อมเพย์
+    box_w, box_h = 220, 56
+    bx1 = (W - box_w) // 2
+    by1 = header_h + 22
+    draw.rectangle([bx1, by1, bx1 + box_w, by1 + box_h], fill="white", outline=pp_blue, width=2)
+    f_thai_sub = _load_pil_font(14)
+    f_pp_bold = _load_pil_font(24)
+    draw.text((bx1 + 115, by1 + 4), "พร้อมเพย์", fill=pp_blue, font=f_thai_sub)
+    draw.text((bx1 + 18, by1 + 21), "Prompt", fill=pp_blue, font=f_pp_bold)
+    draw.rectangle([bx1 + 112, by1 + 22, bx1 + 198, by1 + 50], fill=pp_blue)
+    draw.text((bx1 + 120, by1 + 21), "Pay", fill="white", font=f_pp_bold)
+
+    # 3. สร้าง QR Code ความละเอียดสูง (ERROR_CORRECT_H เพื่อให้วางโลโก้ตรงกลางได้และสแกนติด 100%)
     qr = qrcode.QRCode(
         version=None,
-        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        error_correction=qrcode.constants.ERROR_CORRECT_H,
         box_size=10,
-        border=3,
+        border=2,
     )
     qr.add_data(payload)
     qr.make(fit=True)
-    pil_img = qr.make_image(fill_color="black", back_color="white").convert("RGBA")
-    pil_img = pil_img.resize((size, size), PILImage.NEAREST)
-    pil_img = pil_img.transpose(PILImage.FLIP_TOP_BOTTOM)
+    qr_size = 330
+    qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGBA")
+    qr_img = qr_img.resize((qr_size, qr_size), PILImage.NEAREST)
 
-    tex = Texture.create(size=(size, size), colorfmt="rgba")
-    tex.blit_buffer(pil_img.tobytes(), colorfmt="rgba", bufferfmt="ubyte")
+    # วาดตราสัญลักษณ์ Thai QR ตรงกลางคิวอาร์โค้ดเหมือนป้ายธนาคาร
+    qdraw = ImageDraw.Draw(qr_img)
+    cx, cy = qr_size // 2, qr_size // 2
+    badge = 46
+    qdraw.rounded_rectangle([cx - badge // 2, cy - badge // 2, cx + badge // 2, cy + badge // 2], radius=8, fill="white", outline=navy, width=3)
+    qdraw.rectangle([cx - 12, cy - 12, cx - 2, cy - 2], fill=navy)
+    qdraw.rectangle([cx + 2, cy - 12, cx + 12, cy - 2], fill=navy)
+    qdraw.rectangle([cx - 12, cy + 2, cx - 2, cy + 12], fill=navy)
+    qdraw.polygon([(cx + 2, cy + 2), (cx + 22, cy + 20), (cx + 2, cy + 20)], fill=teal)
+
+    qx = (W - qr_size) // 2
+    qy = by1 + box_h + 18
+    card.paste(qr_img, (qx, qy))
+
+    # 4. ชื่อร้านค้า + เลขบัญชีพร้อมเพย์ + ยอดเงินด้านล่างป้าย
+    f_store = _load_pil_font(28)
+    f_acc = _load_pil_font(20)
+    f_amt = _load_pil_font(26)
+
+    disp_store = (store_name or "ร้านค้าพร้อมเพย์").strip()[:28]
+    st_bbox = draw.textbbox((0, 0), disp_store, font=f_store)
+    st_w = st_bbox[2] - st_bbox[0]
+    draw.text(((W - st_w) // 2, qy + qr_size + 14), disp_store, fill=(20, 20, 20, 255), font=f_store)
+
+    masked_pp = pp_id if len(pp_id) != 10 else f"{pp_id[:3]}-{pp_id[3:6]}-{pp_id[6:]}"
+    acc_txt = f"พร้อมเพย์: {masked_pp}"
+    ac_bbox = draw.textbbox((0, 0), acc_txt, font=f_acc)
+    ac_w = ac_bbox[2] - ac_bbox[0]
+    draw.text(((W - ac_w) // 2, qy + qr_size + 56), acc_txt, fill=(75, 85, 99, 255), font=f_acc)
+
+    amt_txt = f"ยอดชำระ {amount:,.2f} บาท"
+    am_bbox = draw.textbbox((0, 0), amt_txt, font=f_amt)
+    am_w = am_bbox[2] - am_bbox[0]
+    draw.text(((W - am_w) // 2, qy + qr_size + 90), amt_txt, fill=navy, font=f_amt)
+
+    card = card.transpose(PILImage.FLIP_TOP_BOTTOM)
+    tex = Texture.create(size=(W, H), colorfmt="rgba")
+    tex.blit_buffer(card.tobytes(), colorfmt="rgba", bufferfmt="ubyte")
     return tex
+
+
+# ==============================================================================
+# Pure-Python Multi-Scale EAN-13 / EAN-8 / UPC-A Decoder
+# ==============================================================================
+EAN_L = {
+    "0001101": "0", "0011001": "1", "0010011": "2", "0111101": "3", "0100011": "4",
+    "0110001": "5", "0101111": "6", "0111011": "7", "0110111": "8", "0001011": "9"
+}
+EAN_G = {
+    "0100111": "0", "0110011": "1", "0011011": "2", "0100001": "3", "0011101": "4",
+    "0111001": "5", "0000101": "6", "0010001": "7", "0001001": "8", "0010111": "9"
+}
+EAN_R = {
+    "1110010": "0", "1100110": "1", "1101100": "2", "1000010": "3", "1011100": "4",
+    "1001110": "5", "1010000": "6", "1000100": "7", "1001000": "8", "1110100": "9"
+}
+EAN_FIRST = {
+    "LLLLLL": "0", "LLGLGG": "1", "LLGGLG": "2", "LLGGGL": "3", "LGLLGG": "4",
+    "LGGLLG": "5", "LGGGLL": "6", "LGLGLG": "7", "LGLGGL": "8", "LGGLGL": "9"
+}
+
+
+def _verify_ean13(code: str) -> bool:
+    if len(code) != 13 or not code.isdigit():
+        return False
+    s = sum(int(code[i]) * (1 if i % 2 == 0 else 3) for i in range(12))
+    return ((10 - (s % 10)) % 10) == int(code[12])
+
+
+def _verify_ean8(code: str) -> bool:
+    if len(code) != 8 or not code.isdigit():
+        return False
+    s = sum(int(code[i]) * (3 if i % 2 == 0 else 1) for i in range(7))
+    return ((10 - (s % 10)) % 10) == int(code[7])
+
+
+def _decode_bits_ean(bits_str: str) -> str:
+    idx = bits_str.find("101")
+    while idx != -1 and idx + 95 <= len(bits_str):
+        seg = bits_str[idx:idx + 95]
+        if seg[45:50] == "01010" and seg[92:95] == "101":
+            left_bits = seg[3:45]
+            right_bits = seg[50:92]
+            parity = ""
+            digits = ""
+            ok = True
+            for i in range(6):
+                chunk = left_bits[i * 7:(i + 1) * 7]
+                if chunk in EAN_L:
+                    parity += "L"
+                    digits += EAN_L[chunk]
+                elif chunk in EAN_G:
+                    parity += "G"
+                    digits += EAN_G[chunk]
+                else:
+                    ok = False
+                    break
+            if ok and parity in EAN_FIRST:
+                first_d = EAN_FIRST[parity]
+                for i in range(6):
+                    chunk = right_bits[i * 7:(i + 1) * 7]
+                    if chunk in EAN_R:
+                        digits += EAN_R[chunk]
+                    else:
+                        ok = False
+                        break
+                if ok and _verify_ean13(first_d + digits):
+                    return first_d + digits
+        idx = bits_str.find("101", idx + 1)
+
+    idx = bits_str.find("101")
+    while idx != -1 and idx + 67 <= len(bits_str):
+        seg = bits_str[idx:idx + 67]
+        if seg[31:36] == "01010" and seg[64:67] == "101":
+            left_bits = seg[3:31]
+            right_bits = seg[36:64]
+            digits = ""
+            ok = True
+            for i in range(4):
+                c = left_bits[i * 7:(i + 1) * 7]
+                if c in EAN_L:
+                    digits += EAN_L[c]
+                else:
+                    ok = False
+                    break
+            if ok:
+                for i in range(4):
+                    c = right_bits[i * 7:(i + 1) * 7]
+                    if c in EAN_R:
+                        digits += EAN_R[c]
+                    else:
+                        ok = False
+                        break
+            if ok and _verify_ean8(digits):
+                return digits
+        idx = bits_str.find("101", idx + 1)
+    return ""
+
+
+def _scan_1d_row(row_vals) -> str:
+    n = len(row_vals)
+    if n < 110:
+        return ""
+    win = max(20, n // 14)
+    raw_bits = []
+    for i in range(n):
+        s = max(0, i - win)
+        e = min(n, i + win)
+        sub = row_vals[s:e]
+        mn, mx = min(sub), max(sub)
+        if mx - mn < 18:
+            raw_bits.append("0")
+        else:
+            raw_bits.append("1" if row_vals[i] < (mn + mx) * 0.50 else "0")
+
+    runs = []
+    cur = raw_bits[0]
+    cnt = 1
+    for b in raw_bits[1:]:
+        if b == cur:
+            cnt += 1
+        else:
+            runs.append((cur, cnt))
+            cur = b
+            cnt = 1
+    runs.append((cur, cnt))
+
+    if len(runs) < 43:
+        return ""
+
+    for start in range(len(runs) - 42):
+        if runs[start][0] == "1":
+            mod_w = (runs[start][1] + runs[start + 1][1] + runs[start + 2][1]) / 3.0
+            if 1.0 <= mod_w <= 25.0:
+                end_idx = min(len(runs), start + 60)
+                norm = "".join(c * max(1, min(4, round(cnt_v / mod_w))) for c, cnt_v in runs[start:end_idx])
+                res = _decode_bits_ean(norm)
+                if res:
+                    return res
+    return ""
+
+
+def decode_barcode_pil(pil_gray: PILImage.Image) -> str:
+    # เฉลี่ยแนวตั้ง 5 พิกเซล (Box blur 1D) เพื่อลด Noise ของกล้องมือถือแล้วเพิ่ม Contrast
+    w, h = pil_gray.size
+    enhanced = ImageOps.autocontrast(pil_gray, cutoff=2)
+    for img in (enhanced, enhanced.rotate(90, expand=True)):
+        iw, ih = img.size
+        for ratio in (0.50, 0.44, 0.56, 0.38, 0.62):
+            yc = int(ih * ratio)
+            y0 = max(0, yc - 2)
+            y1 = min(ih, yc + 3)
+            band = img.crop((0, y0, iw, y1))
+            bh = y1 - y0
+            px = list(band.getdata())
+            row = [sum(px[r * iw + x] for r in range(bh)) // bh for x in range(iw)]
+            res = _scan_1d_row(row)
+            if res:
+                return res
+    return ""
 
 
 class MobilePOSDatabase:
@@ -305,7 +556,8 @@ class SmartPOSMobileApp(App):
         self.torch_on = False
         self.scan_target_mode = "pos"
         self.scanner_popup = None
-        self.cam_rotation_offset = 0  # กดปุ่มหมุนภาพเพิ่มได้หากบางรุ่นเอียงไม่ตรง
+        self.cam_rotation_offset = 0
+        self.af_event = None
 
         if platform == "android":
             try:
@@ -371,7 +623,6 @@ class SmartPOSMobileApp(App):
         return root
 
     def _bind_camera_orientation_fix(self):
-        # หมุนภาพกล้อง Kivy บน Android ให้ตั้งตรงตามหน้าจอมือถือ (แก้ปัญหากล้องตะแคง/สลับทิศ)
         with self.camera_widget.canvas.before:
             PushMatrix()
             self.cam_rot = Rotate(angle=0, origin=self.camera_widget.center)
@@ -396,6 +647,57 @@ class SmartPOSMobileApp(App):
         if hasattr(self, "_update_cam_rot_fn"):
             self._update_cam_rot_fn()
 
+    def _get_real_android_camera(self):
+        cam_obj = getattr(self.camera_widget, "_camera", None)
+        if cam_obj is None:
+            return None
+        # Kivy CameraAndroid เก็บ android.hardware.Camera ไว้ที่ _device (หรือ _android_camera ในบางรุ่น)
+        return getattr(cam_obj, "_device", None) or getattr(cam_obj, "_android_camera", None)
+
+    def _enable_android_autofocus(self, torch=False):
+        if platform != "android":
+            return
+        try:
+            android_cam = self._get_real_android_camera()
+            if android_cam is not None:
+                params = android_cam.getParameters()
+                focus_modes = params.getSupportedFocusModes()
+                if focus_modes is not None:
+                    # ให้ความสำคัญกับ continuous-picture และ macro เพื่อให้โฟกัสบาร์โค้ดระยะใกล้ได้คมชัด
+                    for mode_name in ("continuous-picture", "continuous-video", "macro", "auto"):
+                        if focus_modes.contains(mode_name):
+                            params.setFocusMode(mode_name)
+                            break
+                flash_modes = params.getSupportedFlashModes()
+                if flash_modes is not None:
+                    if torch and flash_modes.contains("torch"):
+                        params.setFlashMode("torch")
+                    elif flash_modes.contains("off"):
+                        params.setFlashMode("off")
+                android_cam.setParameters(params)
+                try:
+                    android_cam.cancelAutoFocus()
+                except Exception:
+                    pass
+                android_cam.autoFocus(None)
+        except Exception as e:
+            print("AutoFocus setup:", e)
+
+    def _periodic_autofocus(self, dt):
+        if self.cam_enabled:
+            self._enable_android_autofocus(torch=self.torch_on)
+
+    def _trigger_tap_focus(self, *_):
+        self._enable_android_autofocus(torch=self.torch_on)
+        if hasattr(self, "popup_scan_status"):
+            self.popup_scan_status.text = "กำลังล็อกโฟกัสระยะใกล้... ถือห่างบาร์โค้ด ~12-15 ซม."
+
+    def _toggle_torch(self, btn):
+        self.torch_on = not self.torch_on
+        self._enable_android_autofocus(torch=self.torch_on)
+        btn.text = "ปิดแฟลช" if self.torch_on else "แฟลช"
+        btn.background_color = C_XP_ORANGE if self.torch_on else C_XP_BLUE
+
     def _init_gms_barcode_detector(self):
         if hasattr(self, "gms_detector"):
             return self.gms_detector
@@ -415,49 +717,9 @@ class SmartPOSMobileApp(App):
                 detector = BarcodeDetectorBuilder(ctx).build()
                 if detector.isOperational():
                     self.gms_detector = detector
-                else:
-                    print("GMS BarcodeDetector not operational yet")
             except Exception as e:
                 print("GMS Vision init error:", e)
         return self.gms_detector
-
-    def _enable_android_autofocus(self, torch=False):
-        if platform != "android":
-            return
-        try:
-            cam_obj = getattr(self.camera_widget, "_camera", None)
-            android_cam = getattr(cam_obj, "_android_camera", None)
-            if android_cam is not None:
-                params = android_cam.getParameters()
-                focus_modes = params.getSupportedFocusModes()
-                if focus_modes is not None:
-                    if focus_modes.contains("continuous-picture"):
-                        params.setFocusMode("continuous-picture")
-                    elif focus_modes.contains("continuous-video"):
-                        params.setFocusMode("continuous-video")
-                    elif focus_modes.contains("auto"):
-                        params.setFocusMode("auto")
-                flash_modes = params.getSupportedFlashModes()
-                if flash_modes is not None:
-                    if torch and flash_modes.contains("torch"):
-                        params.setFlashMode("torch")
-                    elif flash_modes.contains("off"):
-                        params.setFlashMode("off")
-                android_cam.setParameters(params)
-                android_cam.autoFocus(None)
-        except Exception as e:
-            print("AutoFocus setup:", e)
-
-    def _trigger_tap_focus(self, *_):
-        self._enable_android_autofocus(torch=self.torch_on)
-        if hasattr(self, "popup_scan_status"):
-            self.popup_scan_status.text = "กำลังโฟกัสกล้องใหม่... วางบาร์โค้ดตรงเส้นสีแดง"
-
-    def _toggle_torch(self, btn):
-        self.torch_on = not self.torch_on
-        self._enable_android_autofocus(torch=self.torch_on)
-        btn.text = "ปิดแฟลช" if self.torch_on else "แฟลช"
-        btn.background_color = C_XP_ORANGE if self.torch_on else C_XP_BLUE
 
     def _play_beep_and_vibrate(self):
         if platform != "android":
@@ -499,12 +761,14 @@ class SmartPOSMobileApp(App):
             red_line.points = [cx - w * 0.42, cy, cx + w * 0.42, cy]
 
         guide_overlay.bind(pos=update_guide, size=update_guide)
+        # แตะที่ภาพกล้องเพื่อสั่ง Auto-Focus ตรงจุดนั้นทันที
+        cam_stage.bind(on_touch_down=lambda inst, touch: self._trigger_tap_focus() if inst.collide_point(*touch.pos) else None)
         cam_stage.add_widget(guide_overlay)
         root_box.add_widget(cam_stage)
 
         self.popup_scan_status = Label(
-            text="ส่องบาร์โค้ดให้ตรงเส้นแดง (กด 'หมุนจอ' หากภาพยังตะแคง)",
-            font_size=dp(12), bold=True, color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(26)
+            text="ถือห่างบาร์โค้ด ~12-15 ซม. ให้เส้นแดงพาดผ่าน (แตะจอเพื่อโฟกัส)",
+            font_size=dp(11), bold=True, color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(26)
         )
         root_box.add_widget(self.popup_scan_status)
 
@@ -526,7 +790,7 @@ class SmartPOSMobileApp(App):
         root_box.add_widget(ctrl_row)
 
         pop = Popup(
-            title="สแกนบาร์โค้ด (Google Vision Scanner)",
+            title="สแกนบาร์โค้ด (แตะภาพเพื่อโฟกัสระยะใกล้)",
             content=root_box,
             size_hint=(0.94, 0.84),
             auto_dismiss=False
@@ -536,6 +800,9 @@ class SmartPOSMobileApp(App):
         def close_scanner(*_):
             self.cam_enabled = False
             self.torch_on = False
+            if self.af_event is not None:
+                self.af_event.cancel()
+                self.af_event = None
             try:
                 self._enable_android_autofocus(torch=False)
                 self.camera_widget.play = False
@@ -558,8 +825,9 @@ class SmartPOSMobileApp(App):
             self.camera_widget.play = True
             if hasattr(self, "_update_cam_rot_fn"):
                 Clock.schedule_once(lambda dt: self._update_cam_rot_fn(), 0.1)
-            Clock.schedule_once(lambda dt: self._enable_android_autofocus(torch=False), 0.6)
-            Clock.schedule_once(lambda dt: self._enable_android_autofocus(torch=False), 1.5)
+            Clock.schedule_once(lambda dt: self._enable_android_autofocus(torch=False), 0.5)
+            # กระตุ้น Auto-Focus ซ้ำทุก 1.8 วินาทีระหว่างเปิดหน้าต่างสแกน
+            self.af_event = Clock.schedule_interval(self._periodic_autofocus, 1.8)
         except Exception as e:
             self.popup_scan_status.text = f"เปิดกล้องไม่สำเร็จ: {e}"
 
@@ -572,6 +840,9 @@ class SmartPOSMobileApp(App):
             pop = self.scanner_popup
             self.cam_enabled = False
             self.torch_on = False
+            if self.af_event is not None:
+                self.af_event.cancel()
+                self.af_event = None
             try:
                 self._enable_android_autofocus(torch=False)
                 self.camera_widget.play = False
@@ -654,24 +925,29 @@ class SmartPOSMobileApp(App):
             pixels = tex.pixels
             code = ""
 
+            # 1) ลองอ่านผ่าน GMS Vision Detector (ถ้าเครื่องพร้อมใช้งาน)
             if platform == "android":
                 detector = self._init_gms_barcode_detector()
                 if detector is not None:
                     bmp = self.Bitmap.createBitmap(w, h, self.BitmapConfig.ARGB_8888)
                     buf = self.ByteBuffer.wrap(pixels)
                     bmp.copyPixelsFromBuffer(buf)
-                    # Google Vision BarcodeDetector อ่านได้ทั้งแนวนอน แนวตั้ง และกลับหัวอัตโนมัติ
                     frame = self.FrameBuilder().setBitmap(bmp).build()
                     barcodes = detector.detect(frame)
                     if barcodes.size() > 0:
                         bc = barcodes.valueAt(0)
                         if bc and bc.rawValue:
                             code = str(bc.rawValue).strip()
-            elif HAS_ZBAR:
+
+            # 2) อ่านด้วย Pure-Python Multi-Scale EAN-13 / EAN-8 (ไม่พึ่งไฟล์ภายนอก 100%)
+            if not code:
                 pil_img = PILImage.frombytes("RGBA", (w, h), pixels).convert("L")
-                decoded = zbar_decode(pil_img) or zbar_decode(pil_img.rotate(90, expand=True))
-                if decoded:
-                    code = decoded[0].data.decode("utf-8", errors="ignore").strip()
+                if HAS_ZBAR:
+                    decoded = zbar_decode(pil_img) or zbar_decode(pil_img.rotate(90, expand=True))
+                    if decoded:
+                        code = decoded[0].data.decode("utf-8", errors="ignore").strip()
+                if not code:
+                    code = decode_barcode_pil(pil_img)
 
             if code:
                 now_t = time.time()
@@ -696,7 +972,7 @@ class SmartPOSMobileApp(App):
         )
         self.hero_title_lbl.bind(size=self.hero_title_lbl.setter("text_size"))
         self.hero_sub_lbl = Label(
-            text="กดปุ่มสีส้ม 'สแกนกล้องใหญ่' เพื่อเปิดกล้องเต็มจอ", font_size=dp(11), color=(0.3, 0.3, 0.3, 1),
+            text="กดปุ่มสีส้ม 'สแกน' เพื่อเปิดกล้องส่องบาร์โค้ด", font_size=dp(11), color=(0.3, 0.3, 0.3, 1),
             halign="left", valign="middle"
         )
         self.hero_sub_lbl.bind(size=self.hero_sub_lbl.setter("text_size"))
@@ -886,26 +1162,22 @@ class SmartPOSMobileApp(App):
                 self.hero_sub_lbl.text = "กรุณาเพิ่มสินค้าลงตะกร้าก่อนชำระเงิน"
                 return
 
-            content = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(6))
+            content = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
             apply_bg(content, C_BG_MAIN)
-
-            content.add_widget(Label(
-                text=f"ยอดสุทธิ: {grand:,.2f} บาท", font_size=dp(20), bold=True,
-                color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(36)
-            ))
 
             if mode == "QR":
                 pp_id = self.db.get_setting("promptpay_id", "0812345678")
+                store_name = self.db.get_setting("store_name", "XP MOBILE POS STORE")
                 payload = generate_promptpay_payload(pp_id, grand)
-                qr_tex = create_qr_texture(payload, size=340)
-                qr_img = Image(texture=qr_tex, size_hint=(1, 1))
+                qr_card_tex = create_thai_qr_card_texture(payload, store_name, pp_id, grand)
+                qr_img = Image(texture=qr_card_tex, size_hint=(1, 1), allow_stretch=True, keep_ratio=True)
                 content.add_widget(qr_img)
-                content.add_widget(Label(
-                    text=f"PromptPay: {pp_id} | สแกนจ่ายได้ทุกธนาคาร",
-                    font_size=dp(13), bold=True, color=C_BLACK, size_hint_y=None, height=dp(26)
-                ))
                 cash_in = None
             else:
+                content.add_widget(Label(
+                    text=f"ยอดสุทธิ: {grand:,.2f} บาท", font_size=dp(20), bold=True,
+                    color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(36)
+                ))
                 content.add_widget(Label(
                     text="รับเงินสดมา (เว้นว่าง = จ่ายพอดี):", font_size=dp(14), color=C_BLACK,
                     size_hint_y=None, height=dp(26)
@@ -934,9 +1206,9 @@ class SmartPOSMobileApp(App):
                 cash_in.bind(text=on_cash_type)
 
             pop = Popup(
-                title="ชำระเงิน (Checkout)",
+                title="THAI QR PAYMENT (PromptPay)" if mode == "QR" else "ชำระเงินสด (Cash Checkout)",
                 content=content,
-                size_hint=(0.88, 0.85),
+                size_hint=(0.90, 0.88 if mode == "QR" else 0.72),
                 auto_dismiss=False
             )
 
@@ -973,9 +1245,9 @@ class SmartPOSMobileApp(App):
                 self.show_receipt_popup(rc_no, items_snap, subtotal, disc, grand, pay_label, cash_val, change_val, mem_phone, mem_name, used_pts, earned_pts, new_pts)
 
             btn_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
-            ok_b = xp_button("ยืนยันชำระเงิน", bg=C_XP_GREEN, fg=C_WHITE, font_size=14)
+            ok_b = xp_button("ยืนยันรับเงินแล้ว", bg=C_XP_GREEN, fg=C_WHITE, font_size=14)
             ok_b.bind(on_release=confirm_pay)
-            cancel_b = xp_button("ยกเลิก", bg=C_DANGER, fg=C_WHITE, font_size=13, size_hint_x=0.4)
+            cancel_b = xp_button("ยกเลิก", bg=C_DANGER, fg=C_WHITE, font_size=13, size_hint_x=0.38)
             cancel_b.bind(on_release=pop.dismiss)
             btn_row.add_widget(ok_b)
             btn_row.add_widget(cancel_b)
@@ -1049,7 +1321,7 @@ class SmartPOSMobileApp(App):
 
         self.stock_right_col = BoxLayout(orientation="vertical", spacing=dp(4))
         self.st_status_lbl = Label(
-            text="กดปุ่ม 'สแกน' เพื่อเปิดกล้องใหญ่ส่องบาร์โค้ดเข้าช่องรหัสอัตโนมัติ",
+            text="กดปุ่ม 'สแกน' เพื่อเปิดกล้องส่องบาร์โค้ดเข้าช่องรหัสอัตโนมัติ",
             font_size=dp(12), bold=True, color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(24)
         )
         self.stock_right_col.add_widget(self.st_status_lbl)
@@ -1140,7 +1412,7 @@ class SmartPOSMobileApp(App):
         scr = Screen(name="report")
         layout = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
 
-        self.rep_store_in = xp_input(hint="ชื่อร้านค้าบนใบเสร็จ", size_hint_y=None, height=dp(40))
+        self.rep_store_in = xp_input(hint="ชื่อร้านค้าบนใบเสร็จและป้าย QR", size_hint_y=None, height=dp(40))
         self.rep_store_in.text = self.db.get_setting("store_name", "XP MOBILE POS STORE")
         self.rep_pp_in = xp_input(hint="เบอร์พร้อมเพย์ / เลขผู้เสียภาษีรับเงิน QR", size_hint_y=None, height=dp(40))
         self.rep_pp_in.text = self.db.get_setting("promptpay_id", "0812345678")
@@ -1173,7 +1445,7 @@ class SmartPOSMobileApp(App):
             return
         self.db.set_setting("store_name", sname)
         self.db.set_setting("promptpay_id", pp)
-        self.rep_summary_lbl.text = f"บันทึกตั้งค่าแล้ว (PromptPay: {pp})"
+        self.rep_summary_lbl.text = f"บันทึกตั้งค่าแล้ว ({sname} | PromptPay: {pp})"
 
     def export_csv(self, *_):
         rows = self.db.get_all_sales()
