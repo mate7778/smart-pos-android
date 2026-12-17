@@ -714,6 +714,7 @@ class SmartPOSMobileApp(App):
         self.redeemed_points = 0
         self.last_scan_code = ""
         self.last_scan_time = 0.0
+        self.scan_ready_time = 0.0
         self.receipt_counter = int(time.time()) % 100000
         self.cam_enabled = False
         self.torch_on = False
@@ -753,7 +754,7 @@ class SmartPOSMobileApp(App):
         header.add_widget(self.cam_toggle_btn)
         root.add_widget(header)
 
-        self.camera_widget = Camera(resolution=(1280, 720), play=False)
+        self.camera_widget = None
         self._bind_camera_orientation_fix()
 
         self.sm = ScreenManager()
@@ -763,7 +764,7 @@ class SmartPOSMobileApp(App):
         self.sm.add_widget(self._build_report_screen())
         root.add_widget(self.sm)
 
-        self.pos_cam_holder.add_widget(self.camera_widget)
+        # lazy camera init
 
         nav = GridLayout(cols=4, size_hint_y=None, height=dp(48), spacing=dp(2), padding=dp(2))
         apply_bg(nav, C_XP_DARK_BLUE)
@@ -832,6 +833,8 @@ class SmartPOSMobileApp(App):
     # Camera & Barcode Scanner
     # --------------------------------------------------------------------------
     def _bind_camera_orientation_fix(self):
+        if self.camera_widget is None:
+            return
         with self.camera_widget.canvas.before:
             PushMatrix()
             self.cam_rot = Rotate(angle=0, origin=self.camera_widget.center)
@@ -839,6 +842,8 @@ class SmartPOSMobileApp(App):
             PopMatrix()
 
         def update_cam_rot(*_):
+            if self.camera_widget is None:
+                return
             self.cam_rot.origin = self.camera_widget.center
             if platform == "android":
                 is_portrait = Window.height >= Window.width
@@ -848,7 +853,6 @@ class SmartPOSMobileApp(App):
                 self.cam_rot.angle = self.cam_rotation_offset % 360
 
         self.camera_widget.bind(pos=update_cam_rot, size=update_cam_rot)
-        Window.bind(size=update_cam_rot)
         self._update_cam_rot_fn = update_cam_rot
 
     def _rotate_camera_90(self, *_):
@@ -945,8 +949,12 @@ class SmartPOSMobileApp(App):
         if self.scanner_popup is not None:
             return
 
-        if self.camera_widget.parent:
-            self.camera_widget.parent.remove_widget(self.camera_widget)
+        self._destroy_camera_widget()
+        self.last_scan_code = ""
+        self.scan_ready_time = time.time() + 0.65
+
+        self.camera_widget = Camera(resolution=(1280, 720), play=False)
+        self._bind_camera_orientation_fix()
 
         root_box = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(6))
         apply_bg(root_box, C_BG_MAIN)
@@ -1019,7 +1027,7 @@ class SmartPOSMobileApp(App):
             if self.sm.current == "stock":
                 self.stock_cam_holder.add_widget(self.camera_widget)
             else:
-                self.pos_cam_holder.add_widget(self.camera_widget)
+                # lazy camera init
             self.scanner_popup = None
             pop.dismiss()
 
@@ -1055,7 +1063,7 @@ class SmartPOSMobileApp(App):
             if self.sm.current == "stock":
                 self.stock_cam_holder.add_widget(self.camera_widget)
             else:
-                self.pos_cam_holder.add_widget(self.camera_widget)
+                # lazy camera init
             self.scanner_popup = None
             pop.dismiss()
 
@@ -1074,7 +1082,9 @@ class SmartPOSMobileApp(App):
             self.process_barcode(code)
 
     def _scan_camera_frame(self, dt):
-        if not self.cam_enabled:
+        if not self.cam_enabled or self.camera_widget is None:
+            return
+        if time.time() < self.scan_ready_time:
             return
         tex = getattr(self.camera_widget, "texture", None)
         if tex is None:
@@ -1142,12 +1152,31 @@ class SmartPOSMobileApp(App):
             self.stock_left_col.height = dp(215)
             self.stock_right_col.size_hint = (1, 1)
 
+    def _destroy_camera_widget(self):
+        self.cam_enabled = False
+        self.torch_on = False
+        if self.af_event is not None:
+            self.af_event.cancel()
+            self.af_event = None
+        if self.camera_widget is not None:
+            try:
+                self._enable_android_autofocus(torch=False)
+                self.camera_widget.play = False
+                core_cam = getattr(self.camera_widget, "_camera", None)
+                if core_cam is not None and hasattr(core_cam, "stop"):
+                    core_cam.stop()
+                android_cam = self._get_real_android_camera()
+                if android_cam is not None:
+                    android_cam.stopPreview()
+                    android_cam.release()
+            except Exception:
+                pass
+            if self.camera_widget.parent:
+                self.camera_widget.parent.remove_widget(self.camera_widget)
+            self.camera_widget = None
+
     def _attach_camera_to(self, holder):
-        if self.scanner_popup is not None:
-            return
-        if self.camera_widget.parent:
-            self.camera_widget.parent.remove_widget(self.camera_widget)
-        holder.add_widget(self.camera_widget)
+        pass
 
     def switch_screen(self, screen_name):
         self.sm.current = screen_name
