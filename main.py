@@ -482,6 +482,23 @@ class MobilePOSDatabase:
         """, (str(sku), str(name), str(detail), float(price), float(cost), int(stock)))
         self.conn.commit()
 
+    def bulk_upsert_products(self, items_list):
+        cur = self.conn.cursor()
+        count = 0
+        for sku, name, detail, price, cost, stock in items_list:
+            cur.execute("""
+                INSERT INTO products (sku, name, detail, price, cost, stock) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sku) DO UPDATE SET
+                    name=excluded.name,
+                    detail=excluded.detail,
+                    price=excluded.price,
+                    cost=excluded.cost,
+                    stock=excluded.stock
+            """, (str(sku), str(name), str(detail), float(price), float(cost), int(stock)))
+            count += 1
+        self.conn.commit()
+        return count
+
     def get_product(self, sku):
         cur = self.conn.cursor()
         cur.execute("SELECT sku, name, detail, price, COALESCE(cost, 0), COALESCE(stock, 0) FROM products WHERE sku = ?", (str(sku),))
@@ -709,6 +726,7 @@ class SmartPOSMobileApp(App):
         self.receipt_counter = int(time.time()) % 100000
         self.cam_enabled = False
         self.torch_on = False
+        self.continuous_scan_mode = False
         self.scan_target_mode = "pos"
         self.scanner_popup = None
         self.cam_rotation_offset = 0
@@ -901,6 +919,17 @@ class SmartPOSMobileApp(App):
         btn.text = "ปิดแฟลช" if self.torch_on else "แฟลช"
         btn.background_color = C_XP_ORANGE if self.torch_on else C_XP_BLUE
 
+    def _toggle_continuous_mode(self, btn):
+        self.continuous_scan_mode = not self.continuous_scan_mode
+        if self.continuous_scan_mode:
+            btn.text = "สแกนรัว: เปิด"
+            btn.background_color = C_XP_GREEN
+            self.popup_scan_status.text = "โหมดสแกนรัวเปิดอยู่: ส่องชิ้นถัดไปได้ต่อเนื่องเลย!"
+        else:
+            btn.text = "สแกนรัว: ปิด"
+            btn.background_color = C_BG_ELEV
+            self.popup_scan_status.text = "โหมดสแกนทีละชิ้น: เจอสินค้าแล้วจะปิดกล้องอัตโนมัติ"
+
     def _init_gms_barcode_detector(self):
         if hasattr(self, "gms_detector"):
             return self.gms_detector
@@ -997,21 +1026,32 @@ class SmartPOSMobileApp(App):
 
         self.popup_scan_status = Label(
             text="ถือห่างบาร์โค้ด ~12-15 ซม. ให้เส้นแดงพาดผ่าน (แตะจอเพื่อโฟกัส)",
-            font_size=dp(11), bold=True, color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(26)
+            font_size=dp(11), bold=True, color=C_XP_DARK_BLUE, size_hint_y=None, height=dp(28)
         )
         root_box.add_widget(self.popup_scan_status)
 
-        ctrl_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        focus_b = xp_button("โฟกัส", bg=C_XP_GREEN, fg=C_WHITE, font_size=12)
+        ctrl_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(3))
+
+        if target == "pos":
+            cont_b = xp_button(
+                "สแกนรัว: เปิด" if self.continuous_scan_mode else "สแกนรัว: ปิด",
+                bg=C_XP_GREEN if self.continuous_scan_mode else C_BG_ELEV,
+                fg=C_WHITE if self.continuous_scan_mode else C_BLACK,
+                font_size=11
+            )
+            cont_b.bind(on_release=lambda inst: self._toggle_continuous_mode(inst))
+            ctrl_row.add_widget(cont_b)
+
+        focus_b = xp_button("โฟกัส", bg=C_XP_BLUE, fg=C_WHITE, font_size=11)
         focus_b.bind(on_release=self._trigger_tap_focus)
 
-        rot_b = xp_button("หมุนภาพ", bg=C_XP_DARK_BLUE, fg=C_WHITE, font_size=12)
+        rot_b = xp_button("หมุน", bg=C_XP_DARK_BLUE, fg=C_WHITE, font_size=11, size_hint_x=0.75)
         rot_b.bind(on_release=self._rotate_camera_90)
 
-        flash_b = xp_button("แฟลช", bg=C_XP_BLUE, fg=C_WHITE, font_size=12)
+        flash_b = xp_button("แฟลช", bg=C_XP_BLUE, fg=C_WHITE, font_size=11, size_hint_x=0.8)
         flash_b.bind(on_release=lambda inst: self._toggle_torch(inst))
 
-        close_b = xp_button("ปิด", bg=C_DANGER, fg=C_WHITE, font_size=12, size_hint_x=0.7)
+        close_b = xp_button("เสร็จสิ้น", bg=C_DANGER, fg=C_WHITE, font_size=11, size_hint_x=0.85)
         ctrl_row.add_widget(focus_b)
         ctrl_row.add_widget(rot_b)
         ctrl_row.add_widget(flash_b)
@@ -1019,9 +1059,9 @@ class SmartPOSMobileApp(App):
         root_box.add_widget(ctrl_row)
 
         pop = Popup(
-            title="สแกนบาร์โค้ด (แตะภาพเพื่อโฟกัสระยะใกล้)",
+            title="สแกนบาร์โค้ด (เปิด 'สแกนรัว' เพื่อยิงต่อเนื่อง)",
             content=root_box,
-            size_hint=(0.94, 0.84),
+            size_hint=(0.95, 0.86),
             auto_dismiss=False
         )
         self.scanner_popup = pop
@@ -1046,6 +1086,21 @@ class SmartPOSMobileApp(App):
 
     def _handle_scanned_result(self, code):
         self._play_beep_and_vibrate()
+
+        if self.scan_target_mode == "pos" and self.continuous_scan_mode:
+            found = self.process_barcode(code)
+            subtotal, qty, disc, grand = self.get_totals()
+            if found:
+                item_name = self.cart[code]["name"]
+                item_qty = self.cart[code]["qty"]
+                self.popup_scan_status.text = f"+ {item_name} (x{item_qty}) | ตะกร้ารวม {qty} ชิ้น ({grand:,.2f} ฿)"
+                self.popup_scan_status.color = C_XP_GREEN
+            else:
+                self.popup_scan_status.text = f"ไม่พบรหัส {code} ในคลัง! (ส่องชิ้นถัดไปได้)"
+                self.popup_scan_status.color = C_DANGER
+            self.scan_ready_time = time.time() + 1.35
+            return
+
         if self.scanner_popup is not None:
             pop = self.scanner_popup
             self._destroy_camera_widget()
@@ -1103,7 +1158,8 @@ class SmartPOSMobileApp(App):
 
             if code:
                 now_t = time.time()
-                if code != self.last_scan_code or (now_t - self.last_scan_time) > 2.0:
+                cooldown = 1.6 if self.continuous_scan_mode else 2.0
+                if code != self.last_scan_code or (now_t - self.last_scan_time) > cooldown:
                     self.last_scan_code = code
                     self.last_scan_time = now_t
                     self._handle_scanned_result(code)
@@ -1131,7 +1187,7 @@ class SmartPOSMobileApp(App):
         else:
             self.stock_root.orientation = "vertical"
             self.stock_left_col.size_hint = (1, None)
-            self.stock_left_col.height = dp(215)
+            self.stock_left_col.height = dp(248)
             self.stock_right_col.size_hint = (1, 1)
 
     def switch_screen(self, screen_name):
@@ -1357,13 +1413,13 @@ class SmartPOSMobileApp(App):
         if code:
             self.process_barcode(code)
 
-    def process_barcode(self, code):
+    def process_barcode(self, code) -> bool:
         prod = self.db.get_product(code)
         if not prod:
             self.hero_title_lbl.text = f"ไม่พบรหัส: {code}"
             self.hero_sub_lbl.text = "ไปแท็บ '2. คลังสินค้า' เพื่อเพิ่มสินค้านี้"
             self.hero_price_lbl.text = "0.00 บาท"
-            return
+            return False
         sku, name, detail, price, cost, stock = prod
         if sku in self.cart:
             self.cart[sku]["qty"] += 1
@@ -1381,6 +1437,7 @@ class SmartPOSMobileApp(App):
         self.hero_sub_lbl.text = f"SKU: {sku} | @{price:,.2f} ฿{warn_stock}"
         self.hero_price_lbl.text = f"{price * qty:,.2f} บาท"
         self.refresh_cart_ui()
+        return True
 
     def lookup_member(self, *_):
         phone = "".join(ch for ch in self.pos_mem_in.text.strip() if ch.isdigit())
@@ -1675,14 +1732,24 @@ class SmartPOSMobileApp(App):
         self.stock_left_col.add_widget(self.st_name_in)
         self.stock_left_col.add_widget(num_row)
 
-        btn_row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
-        save_b = xp_button("บันทึกสินค้า", bg=C_XP_GREEN, fg=C_WHITE, font_size=13)
+        btn_row = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(4))
+        save_b = xp_button("บันทึกสินค้า", bg=C_XP_GREEN, fg=C_WHITE, font_size=12)
         save_b.bind(on_release=self.save_stock_item)
-        del_b = xp_button("ลบตามรหัส", bg=C_DANGER, fg=C_WHITE, font_size=13, size_hint_x=0.42)
+        del_b = xp_button("ลบตามรหัส", bg=C_DANGER, fg=C_WHITE, font_size=12, size_hint_x=0.45)
         del_b.bind(on_release=self.delete_stock_item)
         btn_row.add_widget(save_b)
         btn_row.add_widget(del_b)
         self.stock_left_col.add_widget(btn_row)
+
+        csv_row = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(4))
+        exp_csv_b = xp_button("ส่งออก CSV", bg=C_XP_BLUE, fg=C_WHITE, font_size=11)
+        exp_csv_b.bind(on_release=self.export_products_csv)
+        imp_csv_b = xp_button("นำเข้า CSV", bg=C_XP_DARK_BLUE, fg=C_WHITE, font_size=11)
+        imp_csv_b.bind(on_release=self.import_products_csv)
+        csv_row.add_widget(exp_csv_b)
+        csv_row.add_widget(imp_csv_b)
+        self.stock_left_col.add_widget(csv_row)
+
         self.stock_root.add_widget(self.stock_left_col)
 
         self.stock_right_col = BoxLayout(orientation="vertical", spacing=dp(4))
@@ -1698,6 +1765,76 @@ class SmartPOSMobileApp(App):
 
         scr.add_widget(self.stock_root)
         return scr
+
+    def export_products_csv(self, *_):
+        try:
+            prods = self.db.get_all_products()
+            dl_dir = self._get_public_download_dir()
+            ts_path = os.path.join(dl_dir, f"products_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
+            tpl_path = os.path.join(dl_dir, "products_import.csv")
+
+            for path_out in (ts_path, tpl_path):
+                with open(path_out, "w", newline="", encoding="utf-8-sig") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["SKU", "Name", "Price", "Cost", "Stock", "Detail"])
+                    if prods:
+                        for sku, name, detail, price, cost, stock in prods:
+                            writer.writerow([sku, name, f"{price:.2f}", f"{cost:.2f}", stock, detail])
+                    else:
+                        writer.writerow(["8850000000001", "ตัวอย่างสินค้า A", "20.00", "12.00", "50", ""])
+
+            self.st_status_lbl.text = f"ส่งออก CSV แล้ว ({len(prods)} รายการ) -> Download/products_import.csv"
+        except Exception as e:
+            self.st_status_lbl.text = f"ส่งออก CSV ล้มเหลว: {e}"
+
+    def import_products_csv(self, *_):
+        def do_import():
+            try:
+                dl_dir = self._get_public_download_dir()
+                csv_path = os.path.join(dl_dir, "products_import.csv")
+                if not os.path.exists(csv_path):
+                    self.export_products_csv()
+                    self.st_status_lbl.text = "สร้างไฟล์ต้นแบบ Download/products_import.csv ให้แล้ว กรอกข้อมูลแล้วกดนำเข้าอีกครั้ง"
+                    return
+
+                parsed_items = []
+                with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+                    reader = csv.reader(f)
+                    for row_idx, row in enumerate(reader):
+                        if not row or len(row) < 3:
+                            continue
+                        sku = str(row[0]).strip()
+                        name = str(row[1]).strip()
+                        if row_idx == 0 and sku.lower() in ("sku", "barcode", "รหัส", "รหัสบาร์โค้ด"):
+                            continue
+                        if not sku or not name:
+                            continue
+                        try:
+                            price = float(str(row[2]).replace(",", "").strip())
+                        except ValueError:
+                            continue
+                        try:
+                            cost = float(str(row[3]).replace(",", "").strip()) if len(row) > 3 and str(row[3]).strip() else 0.0
+                        except ValueError:
+                            cost = 0.0
+                        try:
+                            stock = int(float(str(row[4]).replace(",", "").strip())) if len(row) > 4 and str(row[4]).strip() else 0
+                        except ValueError:
+                            stock = 0
+                        detail = str(row[5]).strip() if len(row) > 5 else ""
+                        parsed_items.append((sku, name, detail, price, cost, stock))
+
+                if not parsed_items:
+                    self.st_status_lbl.text = "ไม่พบข้อมูลสินค้าที่ถูกต้องใน Download/products_import.csv"
+                    return
+
+                cnt = self.db.bulk_upsert_products(parsed_items)
+                self.refresh_stock_list()
+                self.st_status_lbl.text = f"นำเข้าและอัปเดตสินค้าสำเร็จ {cnt} รายการ จาก products_import.csv!"
+            except Exception as e:
+                self.st_status_lbl.text = f"นำเข้า CSV ล้มเหลว: {e}"
+
+        self._verify_admin_pin("นำเข้า/อัปเดตสินค้าจาก Download/products_import.csv", do_import)
 
     def save_stock_item(self, *_):
         sku = self.st_sku_in.text.strip()
